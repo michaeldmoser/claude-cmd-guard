@@ -88,6 +88,10 @@ pub struct RawConfig {
     pub shells: Vec<Shell>,
     #[serde(default)]
     pub benign_commands: Vec<String>,
+    #[serde(default)]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub log_redact_flags: Vec<String>,
 }
 
 fn default_ask() -> Action {
@@ -108,6 +112,8 @@ pub struct Config {
     /// Read-only helpers a guarded command may be composed with while still
     /// qualifying for an outright allow. See `Report::unvetted`.
     pub benign: HashSet<String>,
+    pub log_path: Option<String>,
+    pub log_redact_flags: Vec<String>,
 }
 
 impl Config {
@@ -129,6 +135,8 @@ impl Config {
             wrappers: raw.wrappers.into_iter().map(|w| (w.name.clone(), w)).collect(),
             shells: raw.shells.into_iter().map(|s| (s.name.clone(), s)).collect(),
             benign: raw.benign_commands.into_iter().collect(),
+            log_path: raw.log_path,
+            log_redact_flags: raw.log_redact_flags,
         }
     }
 

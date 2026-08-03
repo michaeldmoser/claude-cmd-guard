@@ -20,6 +20,26 @@
 # Applied to a guarded command that has no explicit action of its own.
 default_action = "ask"
 
+# ── Decision log ────────────────────────────────────────────────────────────
+# One JSONL record per decision, appended, created 0600. Only calls that
+# produced a finding are recorded, so this stays a log of guarded activity
+# rather than of every shell command. Unset to disable.
+#
+# `claude-cmd-guard --report` reads it back and shows which subcommands prompt
+# most often, what has been auto-approved, which rules have never matched, and
+# what is blocking outright approvals.
+log_path = "~/.claude/cmd-guard-log.jsonl"
+
+# The logged command line is the raw text, which for some subcommands carries a
+# live credential. The value after any flag named here is replaced with
+# <redacted> before the line is written.
+log_redact_flags = [
+  "--secret-string", "--secret-binary", "--password", "--new-password",
+  "--token", "--auth-token", "--client-secret", "--private-key", "--api-key",
+  "--secret-access-key", "--session-token", "--value", "--from-literal",
+  "--docker-password", "--set-string",
+]
+
 # When the parser cannot statically determine what will execute — a dynamic
 # command name, eval of a variable, or a pipe into a shell — apply
 # `unresolved_action` instead of staying silent.

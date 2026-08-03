@@ -1,4 +1,4 @@
-use claude_cmd_guard::{config, scan};
+use claude_cmd_guard::{audit, config, scan};
 use config::Action;
 use std::io::Read;
 use std::process::ExitCode;
@@ -9,6 +9,7 @@ claude-cmd-guard - Claude Code PreToolUse hook for guarded CLI invocations
   (no args)          read hook JSON on stdin, emit a permission decision
   --check <command>  scan one command and report what it would decide
   --doctor           show the active config and where it came from
+  --report           summarise the decision log to help refine the rules
   --help
 ";
 
@@ -20,6 +21,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--doctor") => doctor(),
+        Some("--report") => match audit::report(&config::load(None).config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("--check") => match args.get(1) {
             Some(cmd) => check(cmd),
             None => {
@@ -43,6 +51,10 @@ fn doctor() -> ExitCode {
         .unwrap_or_else(|| "<built-in defaults>".to_string());
 
     println!("config source : {path}");
+    println!(
+        "decision log  : {}",
+        loaded.config.log_path.as_deref().unwrap_or("<disabled>")
+    );
     println!("fail_closed   : {}", loaded.config.fail_closed);
     println!("unresolved    : {}", loaded.config.unresolved_action.as_str());
     let mut guarded: Vec<_> = loaded.config.guarded.values().collect();
@@ -112,6 +124,7 @@ fn hook() -> ExitCode {
     let cwd = payload.get("cwd").and_then(|v| v.as_str());
     let loaded = config::load(cwd);
     let report = scan::scan(command, &loaded.config);
+    audit::write(&loaded.config, &report, command, &payload);
 
     let Some(action) = report.action() else {
         for w in &loaded.warnings {

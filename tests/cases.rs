@@ -456,9 +456,48 @@ allow = ["* describe-*"]
     assert_eq!(scan("aws ec2 delete-snapshot", &c).action(), Some(Action::Ask));
 }
 
+#[test]
+fn secret_bearing_flags_are_redacted_before_logging() {
+    use claude_cmd_guard::audit;
+    let flags: Vec<String> = ["--secret-string", "--token", "--from-literal"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let got = audit::redact_for_test(
+        "aws secretsmanager put-secret-value --secret-id x --secret-string hunter2",
+        &flags,
+    );
+    assert!(got.contains("--secret-string <redacted>"), "{got}");
+    assert!(got.contains("--secret-id x"), "identifiers stay readable: {got}");
+    assert!(!got.contains("hunter2"));
+
+    // the `--flag=value` form has to be caught too
+    let got = audit::redact_for_test("kubectl create secret generic s --from-literal=pw=s3cret", &flags);
+    assert!(!got.contains("s3cret"), "{got}");
+
+    // an inline credential is not attached to any flag, so the flag list alone
+    // would miss it
+    let got = audit::redact_for_test(
+        "heroku config:set REDIS_URL=redis://u:swordfish@h:6379 -a prod",
+        &flags,
+    );
+    assert!(!got.contains("swordfish"), "{got}");
+    let got = audit::redact_for_test("redis-cli -u redis://u:swordfish@h:6379", &flags);
+    assert!(!got.contains("swordfish"), "{got}");
+
+    // ...but ordinary assignments stay readable, or the log is useless
+    for keep in [
+        "AWS_PROFILE=acme aws ec2 describe-instances",
+        "NS=my-namespace kubectl -n $NS get pods",
+        "aws ec2 describe-instances --region eu-west-1",
+    ] {
+        assert_eq!(audit::redact_for_test(keep, &flags), keep);
+    }
+}
 
 /// A flag value must never be mistaken for part of the subcommand: it breaks
-/// rule matching, and is a value the user never meant as a subcommand.
+/// rule matching and drags secrets into the decision log.
 #[test]
 fn flag_values_never_enter_the_subcommand_path() {
     let c = Config::defaults();
@@ -484,6 +523,14 @@ fn flag_values_never_enter_the_subcommand_path() {
     assert_eq!(sub("kubectl -n prod logs mypod"), vec!["logs", "mypod"]);
 }
 
+#[test]
+fn logged_operands_lose_embedded_credentials() {
+    use claude_cmd_guard::audit::mask_operand_for_test as mask;
+    assert_eq!(mask("REDIS_URL=redis://u:p@h:6379"), "REDIS_URL=<redacted>");
+    assert_eq!(mask("redis://user:swordfish@host:6379"), "redis://user:<redacted>@host:6379");
+    assert_eq!(mask("describe-instances"), "describe-instances");
+    assert_eq!(mask("config:get"), "config:get");
+}
 
 #[test]
 fn shipped_defaults_parse() {
