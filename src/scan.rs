@@ -1,0 +1,650 @@
+use crate::config::{Action, Config};
+use std::collections::HashMap;
+use tree_sitter::{Node, Parser};
+
+/// Bounds re-entry through nested `bash -c "bash -c \"…\""` payloads.
+const MAX_DEPTH: usize = 8;
+
+/// Values of variables assigned earlier in the same script. Resolving these is
+/// what keeps `RK=/path/to/tool; $RK run` from being reported as unknowable —
+/// the overwhelmingly common shape in real command lines.
+type Env = HashMap<String, String>;
+
+/// How many leading operands are collected for subcommand matching. Deeper
+/// than any real CLI needs (`aws s3api list-objects` is two).
+const MAX_SUBCOMMAND_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    Guarded {
+        name: String,
+        action: Action,
+        chain: Vec<String>,
+        reason: Option<String>,
+        subcommand: Vec<String>,
+        matched: Option<String>,
+    },
+    Unresolved {
+        what: String,
+        action: Action,
+    },
+}
+
+impl Finding {
+    pub fn action(&self) -> Action {
+        match self {
+            Finding::Guarded { action, .. } | Finding::Unresolved { action, .. } => *action,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Finding::Guarded { name, chain, reason, subcommand, matched, action } => {
+                let invocation = if subcommand.is_empty() {
+                    format!("`{name}`")
+                } else {
+                    format!("`{} {}`", name, subcommand.join(" "))
+                };
+                let mut s = if chain.len() > 1 {
+                    format!("{invocation} invoked via {}", chain.join(" -> "))
+                } else {
+                    format!("{invocation} invoked")
+                };
+                match matched {
+                    Some(p) => s.push_str(&format!(" - {} by rule `{p}`", match action {
+                        Action::Allow => "allowed",
+                        Action::Ask => "asked",
+                        Action::Deny => "denied",
+                    })),
+                    None => s.push_str(" - no subcommand rule matched"),
+                }
+                if let Some(r) = reason {
+                    s.push_str(&format!(" ({r})"));
+                }
+                s
+            }
+            Finding::Unresolved { what, .. } => {
+                format!("cannot statically resolve what runs: {what}")
+            }
+        }
+    }
+}
+
+/// Glob a single token, where `*` matches any run of characters.
+fn glob_token(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let Some((first, tail)) = parts.split_first() else {
+        return true;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middles)) = tail.split_last() else {
+        return true;
+    };
+    for mid in middles {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// Match a whitespace-separated pattern against the leading operands. The
+/// pattern matches a prefix, so `get` covers `kubectl get pods -o yaml`.
+pub fn subcommand_matches(pattern: &str, path: &[String]) -> bool {
+    let tokens: Vec<&str> = pattern.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > path.len() {
+        return false;
+    }
+    tokens.iter().zip(path).all(|(p, t)| glob_token(p, t))
+}
+
+/// The leading non-flag operands of a guarded invocation.
+///
+/// Global flags may precede the subcommand (`aws --region eu-west-1 ec2 …`),
+/// but once the subcommand words have started, the next flag ends them —
+/// everything after that is a flag value or a positional argument. Without
+/// that rule `aws secretsmanager put-secret-value --secret-string hunter2`
+/// would treat `hunter2` as part of the subcommand, which both mismatches the
+/// rules and drags the secret into the decision log.
+///
+/// Collection also stops at the first operand whose value is only known at
+/// runtime, so an unknowable subcommand yields a short path that no `allow`
+/// pattern can match.
+fn subcommand_path(rest: &[Token], value_flags: &[String]) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < rest.len() && path.len() < MAX_SUBCOMMAND_DEPTH {
+        let Some(text) = rest[i].as_deref() else {
+            break;
+        };
+        if text == "--" {
+            i += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            if !path.is_empty() {
+                break;
+            }
+            // `--flag=value` carries its value, so only the split form consumes
+            // the next token.
+            if !text.contains('=') && value_flags.iter().any(|f| f == text) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        path.push(text.to_string());
+        i += 1;
+    }
+    path
+}
+
+/// Deny beats ask beats allow, so a narrow deny can carve an exception out of
+/// a broad allow. Falling through to the tool's own default is what makes an
+/// unknown subcommand safe by construction.
+fn resolve_subcommand(g: &crate::config::Guarded, path: &[String]) -> (Action, Option<String>) {
+    for (patterns, action) in [
+        (&g.deny, Action::Deny),
+        (&g.ask, Action::Ask),
+        (&g.allow, Action::Allow),
+    ] {
+        if let Some(p) = patterns.iter().find(|p| subcommand_matches(p, path)) {
+            return (action, Some(p.clone()));
+        }
+    }
+    (g.action.unwrap_or(Action::Ask), None)
+}
+
+/// A single shell token, or `None` when its value is only known at runtime.
+type Token = Option<String>;
+
+/// Resolves `$NAME` and `${NAME}` only. Anything with a modifier, such as
+/// `${NAME:-default}`, stays unknown.
+fn resolve_expansion(node: Node, src: &[u8], env: &Env) -> Token {
+    let text = node.utf8_text(src).ok()?;
+    let name = text
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| text.strip_prefix('$'))?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    env.get(name).cloned()
+}
+
+fn unescape_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The literal value of a node, or `None` if any part of it is dynamic.
+fn literal_of(node: Node, src: &[u8], env: &Env) -> Token {
+    match node.kind() {
+        "simple_expansion" | "expansion" => resolve_expansion(node, src, env),
+        "command_substitution" | "arithmetic_expansion" | "process_substitution" => None,
+        "word" | "number" | "test_operator" => Some(unescape_word(node.utf8_text(src).ok()?)),
+        "raw_string" => {
+            let t = node.utf8_text(src).ok()?;
+            Some(t.trim_start_matches('\'').trim_end_matches('\'').to_string())
+        }
+        "ansi_c_string" => {
+            let t = node.utf8_text(src).ok()?;
+            Some(unescape_word(t.trim_start_matches("$'").trim_end_matches('\'')))
+        }
+        "string" | "translated_string" => {
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "string_content" {
+                    out.push_str(&unescape_word(child.utf8_text(src).ok()?));
+                } else {
+                    out.push_str(&literal_of(child, src, env)?);
+                }
+            }
+            Some(out)
+        }
+        "concatenation" | "command_name" => {
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                out.push_str(&literal_of(child, src, env)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+fn is_assignment(s: &str) -> bool {
+    match s.find('=') {
+        Some(0) | None => false,
+        Some(i) => {
+            let name = &s[..i];
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+    }
+}
+
+/// Collect a command node's own name plus its argument tokens, in order.
+fn command_tokens(node: Node, src: &[u8], env: &Env) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            if matches!(cursor.field_name(), Some("name") | Some("argument")) {
+                tokens.push(literal_of(cursor.node(), src, env));
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+enum Wrapped {
+    At(usize),
+    Dynamic,
+    NotFound,
+}
+
+/// Exact match, or the flag's letter bundled into a short-option cluster
+/// such as `-lc` carrying `-c`.
+fn flag_matches(flag: &str, text: &str) -> bool {
+    if flag == text {
+        return true;
+    }
+    flag.len() == 2
+        && flag.starts_with('-')
+        && text.starts_with('-')
+        && !text.starts_with("--")
+        && text.contains(flag.as_bytes()[1] as char)
+}
+
+/// Walk a wrapper's operands, skipping flags, their values, `VAR=value`
+/// prefixes and any fixed leading operands, to find the command it runs.
+fn find_wrapped(rest: &[Token], w: &crate::config::Wrapper) -> Wrapped {
+    if !w.inhibit_flags.is_empty() {
+        for t in rest {
+            let Some(text) = t.as_deref() else { continue };
+            if text == "--" {
+                break;
+            }
+            if w.inhibit_flags.iter().any(|f| flag_matches(f, text)) {
+                return Wrapped::NotFound;
+            }
+        }
+    }
+    let mut i = 0;
+    let mut positionals = w.skip_positionals;
+    let mut after_ddash = false;
+    while i < rest.len() {
+        let Some(text) = rest[i].as_deref() else {
+            return Wrapped::Dynamic;
+        };
+        if !after_ddash && text == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && text.starts_with('-') && text.len() > 1 {
+            if w.value_flags.iter().any(|f| f == text) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_assignment(text) {
+            i += 1;
+            continue;
+        }
+        if positionals > 0 {
+            positionals -= 1;
+            i += 1;
+            continue;
+        }
+        return Wrapped::At(i);
+    }
+    Wrapped::NotFound
+}
+
+/// Index of a shell's command-flag payload. Handles bundled short flags, so
+/// `-lc` counts as carrying `-c`.
+fn find_shell_payload(rest: &[Token], flags: &[String]) -> Wrapped {
+    if flags.is_empty() {
+        for (i, t) in rest.iter().enumerate() {
+            let Some(text) = t.as_deref() else {
+                return Wrapped::Dynamic;
+            };
+            if !text.starts_with('-') {
+                return Wrapped::At(i);
+            }
+        }
+        return Wrapped::NotFound;
+    }
+    for (i, t) in rest.iter().enumerate() {
+        let Some(text) = t.as_deref() else {
+            return Wrapped::Dynamic;
+        };
+        if flags.iter().any(|f| flag_matches(f, text)) {
+            return if i + 1 < rest.len() {
+                Wrapped::At(i + 1)
+            } else {
+                Wrapped::NotFound
+            };
+        }
+    }
+    Wrapped::NotFound
+}
+
+struct Scanner<'a> {
+    cfg: &'a Config,
+    findings: Vec<Finding>,
+    env: Env,
+    /// Every non-guarded command the tree runs. An outright `allow` approves
+    /// the whole Bash call, so these have to be accounted for before one is
+    /// emitted.
+    plain_commands: Vec<String>,
+}
+
+impl<'a> Scanner<'a> {
+    fn unresolved(&mut self, what: impl Into<String>) {
+        if self.cfg.fail_closed {
+            self.findings.push(Finding::Unresolved {
+                what: what.into(),
+                action: self.cfg.unresolved_action,
+            });
+        }
+    }
+
+    fn scan_source(&mut self, source: &str, depth: usize) {
+        if depth > MAX_DEPTH {
+            self.unresolved("nested shell payloads exceed the depth limit");
+            return;
+        }
+        let mut parser = Parser::new();
+        if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_err() {
+            self.unresolved("bash grammar failed to load");
+            return;
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            self.unresolved("command could not be parsed");
+            return;
+        };
+        let root = tree.root_node();
+        if self.cfg.flag_syntax_errors && root.has_error() {
+            self.unresolved("command contains a syntax error");
+        }
+
+        let src = source.as_bytes();
+        let mut cursor = root.walk();
+        // Pre-order, source order, so an assignment is recorded before the
+        // command that expands it.
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "command" => self.handle_command(node, src, depth),
+                "pipeline" => self.handle_pipeline(node, src),
+                "redirected_statement" => self.handle_redirect(node, src, depth),
+                "variable_assignment" => self.record_assignment(node, src),
+                _ => {}
+            }
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+    }
+
+    /// Only statement-level assignments persist. A command prefix such as
+    /// `AWS_PROFILE=x aws …` is scoped to that one command, so recording it
+    /// could wrongly resolve a later expansion.
+    fn record_assignment(&mut self, node: Node, src: &[u8]) {
+        if node.parent().map(|p| p.kind()) == Some("command") {
+            return;
+        }
+        let (Some(name), Some(value)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) else {
+            return;
+        };
+        let (Ok(name), Some(value)) = (
+            name.utf8_text(src),
+            literal_of(value, src, &self.env),
+        ) else {
+            return;
+        };
+        self.env.insert(name.to_string(), value);
+    }
+
+    fn handle_command(&mut self, node: Node, src: &[u8], depth: usize) {
+        let tokens = command_tokens(node, src, &self.env);
+        self.analyze(&tokens, depth, Vec::new());
+    }
+
+    /// Resolve an invocation, following wrapper chains until it reaches
+    /// something guarded, a shell payload, or a dead end.
+    fn analyze(&mut self, tokens: &[Token], depth: usize, mut chain: Vec<String>) {
+        let mut tokens = tokens;
+        loop {
+            let Some((head, rest)) = tokens.split_first() else {
+                return;
+            };
+            let Some(raw) = head.as_deref() else {
+                self.unresolved("the command name is built at runtime");
+                return;
+            };
+            if raw.is_empty() {
+                return;
+            }
+            let name = basename(raw).to_string();
+            chain.push(name.clone());
+
+            if let Some(g) = self.cfg.guarded.get(&name) {
+                let subcommand = subcommand_path(rest, &g.value_flags);
+                let (action, matched) = resolve_subcommand(g, &subcommand);
+                self.findings.push(Finding::Guarded {
+                    name,
+                    action,
+                    chain,
+                    reason: g.reason.clone(),
+                    subcommand,
+                    matched,
+                });
+                return;
+            }
+
+            if let Some(w) = self.cfg.wrappers.get(&name) {
+                match find_wrapped(rest, w) {
+                    Wrapped::At(i) => {
+                        tokens = &rest[i..];
+                        continue;
+                    }
+                    Wrapped::Dynamic => {
+                        self.unresolved(format!("`{name}` operands are built at runtime"));
+                        return;
+                    }
+                    Wrapped::NotFound => {
+                        self.plain_commands.push(name);
+                        return;
+                    }
+                }
+            }
+
+            if let Some(s) = self.cfg.shells.get(&name) {
+                match find_shell_payload(rest, &s.command_flags) {
+                    Wrapped::At(i) => match rest[i].as_deref() {
+                        Some(payload) => self.scan_source(payload, depth + 1),
+                        None => self
+                            .unresolved(format!("`{name}` runs a string built at runtime")),
+                    },
+                    Wrapped::Dynamic => {
+                        self.unresolved(format!("`{name}` operands are built at runtime"))
+                    }
+                    Wrapped::NotFound => {}
+                }
+                return;
+            }
+
+            self.plain_commands.push(name);
+            return;
+        }
+    }
+
+    /// `curl … | bash` executes whatever the upstream produced.
+    fn handle_pipeline(&mut self, node: Node, src: &[u8]) {
+        let mut cursor = node.walk();
+        let commands: Vec<Node> = node
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "command")
+            .collect();
+        for cmd in commands.into_iter().skip(1) {
+            let tokens = command_tokens(cmd, src, &self.env);
+            let Some((Some(head), rest)) = tokens.split_first() else {
+                continue;
+            };
+            let name = basename(head);
+            if let Some(s) = self.cfg.shells.get(name)
+                && matches!(find_shell_payload(rest, &s.command_flags), Wrapped::NotFound)
+            {
+                self.unresolved(format!("piped into `{name}`"));
+            }
+        }
+    }
+
+    /// A heredoc fed to a shell is executed, so its body is real source.
+    fn handle_redirect(&mut self, node: Node, src: &[u8], depth: usize) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        if body.kind() != "command" {
+            return;
+        }
+        let tokens = command_tokens(body, src, &self.env);
+        let Some((Some(head), rest)) = tokens.split_first() else {
+            return;
+        };
+        let name = basename(head);
+        let Some(s) = self.cfg.shells.get(name) else {
+            return;
+        };
+        if !matches!(find_shell_payload(rest, &s.command_flags), Wrapped::NotFound) {
+            return;
+        }
+        let mut cursor = node.walk();
+        let mut stack: Vec<Node> = node.children(&mut cursor).collect();
+        let mut bodies = Vec::new();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "heredoc_body"
+                && let Ok(t) = n.utf8_text(src)
+            {
+                bodies.push(t.to_string());
+            }
+            let mut c = n.walk();
+            stack.extend(n.children(&mut c));
+        }
+        for b in bodies {
+            self.scan_source(&b, depth + 1);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    /// Non-guarded commands this call also runs that are not on the benign
+    /// list. Non-empty means an allow-listed subcommand must not be turned
+    /// into an outright `allow`.
+    pub unvetted: Vec<String>,
+}
+
+impl Report {
+    /// `None` means stay silent and let the normal permission flow decide.
+    pub fn action(&self) -> Option<Action> {
+        let action = self.findings.iter().map(Finding::action).max()?;
+        // A hook `allow` approves the entire Bash call, not just the guarded
+        // part, so `aws … && rm -rf x` must never ride in on the allow-list.
+        if action == Action::Allow && !self.unvetted.is_empty() {
+            return None;
+        }
+        Some(action)
+    }
+
+    pub fn reason(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for f in &self.findings {
+            let d = f.describe();
+            if !parts.contains(&d) {
+                parts.push(d);
+            }
+        }
+        parts.join("; ")
+    }
+
+    /// Why an allow-listed command was withheld from an outright allow.
+    pub fn withheld(&self) -> Option<String> {
+        (self.action().is_none() && !self.findings.is_empty()).then(|| {
+            format!(
+                "allow-listed, but the call also runs unvetted {}",
+                self.unvetted
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    }
+}
+
+pub fn scan(command: &str, cfg: &Config) -> Report {
+    let mut scanner = Scanner {
+        cfg,
+        findings: Vec::new(),
+        env: Env::new(),
+        plain_commands: Vec::new(),
+    };
+    scanner.scan_source(command, 0);
+
+    let mut seen = Vec::new();
+    scanner.findings.retain(|f| {
+        let key = f.describe();
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+
+    let mut unvetted: Vec<String> = scanner
+        .plain_commands
+        .into_iter()
+        .filter(|c| !cfg.benign.contains(c))
+        .collect();
+    unvetted.sort();
+    unvetted.dedup();
+
+    Report { findings: scanner.findings, unvetted }
+}

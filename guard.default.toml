@@ -1,0 +1,238 @@
+# claude-cmd-guard — runtime configuration.
+#
+# Edit this file to add tools. No rebuild required; it is read on every hook
+# invocation. Discovery order (first hit wins):
+#
+#   1. $CLAUDE_CMD_GUARD_CONFIG
+#   2. ~/.claude/cmd-guard.toml
+#   3. the defaults compiled into the binary (this file's contents)
+#
+# A project may also ship .claude/cmd-guard.toml. That file can only ADD
+# guarded commands or make an action stricter — it can never remove a guard or
+# weaken one, so cloning a hostile repo cannot silently disarm the hook.
+#
+# In your own config, `wrappers` and `shells` are always unioned with the
+# built-ins below: they are mechanism, not policy, and a short config that just
+# lists tools must not silently lose the unwrapping that makes the list mean
+# anything. `guarded` is policy — declare any entry and yours replaces this
+# list wholesale, so entries can be dropped as well as added.
+
+# Applied to a guarded command that has no explicit action of its own.
+default_action = "ask"
+
+# When the parser cannot statically determine what will execute — a dynamic
+# command name, eval of a variable, or a pipe into a shell — apply
+# `unresolved_action` instead of staying silent.
+fail_closed = true
+unresolved_action = "ask"
+
+# Treating a tree-sitter parse error as unresolvable was measured against 11k
+# real command lines: 51 of the 52 it flagged were accepted by `bash -n`, so
+# the signal is a grammar gap rather than anything suspicious. The parse is
+# error-tolerant and still recovers the command nodes around the bad region,
+# so leaving this off costs no detection. Turn it on for maximum paranoia.
+flag_syntax_errors = false
+
+
+# ── Benign helpers ──────────────────────────────────────────────────────────
+# An `allow` decision approves the WHOLE Bash call, not just the guarded part,
+# so `aws … && rm -rf x` must never ride in on an allow-listed subcommand.
+# A call is only auto-approved when every other command in it is on this list;
+# otherwise the hook stays silent and the normal permission flow decides.
+#
+# Deliberately absent: sed, awk, tee, dd — all of them write files given the
+# right flag (`sed -i`, `awk > file`), which would defeat the point of the
+# gate. Add them here if you would rather have fewer prompts.
+benign_commands = [
+  # filters and formatters
+  "cat", "head", "tail", "less", "more", "nl", "tac", "rev",
+  "grep", "egrep", "fgrep", "rg",
+  "sort", "uniq", "wc", "cut", "tr", "fold", "paste", "join", "comm", "seq",
+  "jq", "yq", "column", "base64", "md5sum", "shasum", "diff", "cmp",
+  # shell noise that surrounds real work
+  "echo", "printf", "true", "false", "date", "sleep", "read",
+  "cd", "pwd", "pushd", "popd", "basename", "dirname", "realpath", "readlink",
+  "test", "[", "[[",
+  # control flow with no side effects of its own
+  "break", "continue", "return", "shift", "exit", "wait", ":",
+  # read-only inspection
+  "ls", "stat", "file", "du", "df", "which", "type", "whereis",
+  "hostname", "whoami", "id", "uname", "tty",
+]
+# Deliberately absent: `find` (`-delete` / `-exec` run arbitrary commands),
+# `git` (push, reset --hard), `mkdir`, `cp`, `mv`.
+
+
+# ── Guarded commands ────────────────────────────────────────────────────────
+# Matched on the basename of the resolved command name, so /usr/local/bin/aws,
+# "aws", 'aws', a"w"s and \aws all match `aws`.
+#
+# Subcommand rules are checked deny -> ask -> allow, then fall through to this
+# tool's `action`. Patterns match token-wise against the leading operands, `*`
+# globs within a token, and a pattern matches a PREFIX — so `get` covers
+# `kubectl get pods -o yaml`. Anything unrecognised lands on `action`, which is
+# what makes a new or misspelled subcommand safe by construction.
+
+[[guarded]]
+name = "aws"
+action = "ask"
+value_flags = [
+  "--region", "--profile", "--output", "--query", "--endpoint-url",
+  "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--color",
+  "--cli-binary-format", "--cli-auto-prompt",
+]
+allow = [
+  "* describe-*",
+  "* list-*",
+  "s3 ls",
+  "sts get-caller-identity",
+]
+# `* get-*` is deliberately NOT allow-listed: it would sweep in
+# `secretsmanager get-secret-value`, `ssm get-parameter --with-decryption`,
+# `ecr get-login-password` and `sts get-session-token`, which read credentials.
+# deny = ["* delete-*", "* terminate-*", "s3 rm", "s3 rb"]
+
+[[guarded]]
+name = "kubectl"
+action = "ask"
+value_flags = [
+  "-n", "--namespace", "-o", "--output", "--context", "--cluster", "--user",
+  "--kubeconfig", "-f", "--filename", "-l", "--selector", "-c", "--container",
+]
+# Reading a secret is a credential read however it is spelled, so it outranks
+# the broad `get` / `describe` allows below.
+deny = []
+ask = ["get secret*", "describe secret*", "get -o yaml secret*"]
+allow = [
+  "get", "describe", "logs", "top", "explain",
+  "api-resources", "api-versions", "version", "cluster-info",
+]
+
+[[guarded]]
+name = "heroku"
+action = "ask"
+value_flags = ["-a", "--app", "-r", "--remote", "--addon", "-n", "--num"]
+allow = ["ps", "apps", "releases", "addons", "domains", "regions"]
+# `config` and `config:get` print live credentials — left on `action`.
+
+[[guarded]]
+name = "argocd"
+action = "ask"
+value_flags = ["--server", "--auth-token", "--grpc-web-root-path", "-o", "--output", "--project"]
+allow = ["app list", "app get", "app diff", "cluster list", "proj list", "version"]
+
+[[guarded]]
+name = "terraform"
+action = "ask"
+value_flags = ["-var", "-var-file", "-state", "-target", "-out", "-backup"]
+allow = ["validate", "fmt", "version", "providers"]
+# `plan` is deliberately not allow-listed: it needs live credentials and takes
+# a lock on remote state.
+
+[[guarded]]
+name = "helm"
+action = "ask"
+value_flags = ["-n", "--namespace", "--kube-context", "-f", "--values", "-o", "--output"]
+allow = ["list", "status", "version", "repo list", "search"]
+# `get values` can print chart secrets — left on `action`.
+
+
+# ── Wrappers ────────────────────────────────────────────────────────────────
+# Commands that take another command as an operand. The scanner skips flags,
+# the values of `value_flags`, `VAR=value` assignments and `skip_positionals`
+# leading operands, then re-analyses whatever follows as a command in its own
+# right — so `sudo -E timeout 10 aws s3 ls` resolves through to `aws`.
+
+[[wrappers]]
+name = "sudo"
+value_flags = ["-u", "-g", "-U", "-C", "-p", "-r", "-t", "--user", "--group", "--prompt", "--role", "--type", "--close-from"]
+
+[[wrappers]]
+name = "doas"
+value_flags = ["-u", "-C"]
+
+[[wrappers]]
+name = "env"
+value_flags = ["-u", "--unset", "-S", "--split-string", "-C", "--chdir"]
+
+[[wrappers]]
+name = "timeout"
+skip_positionals = 1
+value_flags = ["-k", "--kill-after", "-s", "--signal"]
+
+[[wrappers]]
+name = "nice"
+value_flags = ["-n", "--adjustment"]
+
+[[wrappers]]
+name = "ionice"
+value_flags = ["-c", "-n", "-p", "-P", "-u"]
+
+[[wrappers]]
+name = "nohup"
+
+[[wrappers]]
+name = "setsid"
+
+[[wrappers]]
+name = "stdbuf"
+value_flags = ["-i", "-o", "-e", "--input", "--output", "--error"]
+
+[[wrappers]]
+name = "time"
+
+[[wrappers]]
+name = "command"
+inhibit_flags = ["-v", "-V"]
+
+[[wrappers]]
+name = "builtin"
+
+[[wrappers]]
+name = "exec"
+value_flags = ["-a"]
+
+[[wrappers]]
+name = "xargs"
+value_flags = ["-n", "-I", "-i", "-P", "-s", "-L", "-d", "-a", "-E", "-e", "--max-args", "--replace", "--max-procs", "--delimiter", "--arg-file"]
+
+[[wrappers]]
+name = "watch"
+value_flags = ["-n", "-d", "--interval"]
+
+# `ssh host aws …` really does invoke aws, just on another box.
+[[wrappers]]
+name = "ssh"
+skip_positionals = 1
+value_flags = ["-p", "-i", "-o", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-e", "-I", "-J", "-S", "-w", "-Q"]
+
+
+# ── Shells ──────────────────────────────────────────────────────────────────
+# The argument following a command flag is re-parsed as shell source, so
+# `bash -c "aws s3 ls"` and `bash -lc "aws s3 ls"` both resolve through.
+# An empty `command_flags` means the first non-flag operand is the payload,
+# which is how `eval` behaves.
+
+[[shells]]
+name = "bash"
+command_flags = ["-c"]
+
+[[shells]]
+name = "sh"
+command_flags = ["-c"]
+
+[[shells]]
+name = "zsh"
+command_flags = ["-c"]
+
+[[shells]]
+name = "dash"
+command_flags = ["-c"]
+
+[[shells]]
+name = "ksh"
+command_flags = ["-c"]
+
+[[shells]]
+name = "eval"
+command_flags = []
