@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A Claude Code PreToolUse hook that parses Bash commands and gates guarded CLI invocations wherever they appear in the AST."
 license = "MIT"
+repository = "https://github.com/michaeldmoser/claude-cmd-guard"
 readme = "README.md"
 keywords = ["claude", "claude-code", "hook", "permissions", "security"]
 categories = ["command-line-utilities"]
