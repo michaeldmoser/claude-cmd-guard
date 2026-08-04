@@ -28,6 +28,8 @@ which aws                                  # quiet - aws is an argument
 grep -r "aws" .                            # quiet
 echo "the aws tool"                        # quiet
 RK=/opt/tools/review-kit; $RK start        # quiet - resolves to review-kit
+RK="$PWD/bin/review-kit"; "$RK" start      # quiet - $PWD is known
+for f in a.sh b.sh; do bash -n "$f"; done  # quiet - the list is enumerable
 
 foo=$(aws ec2 describe-instances)          # trips
 foo=`aws ec2 describe-instances`           # trips
@@ -37,26 +39,50 @@ bash -lc "aws s3 ls"                       # trips - re-parses the payload
 bash <<EOF … aws s3 ls … EOF               # trips - heredoc into a shell
 "aws" / 'aws' / a"w"s / \aws / ./aws       # trips - quote + path normalising
 A=aws; $A s3 ls                            # trips - resolves the variable
+BIN="$PWD/vendor/aws"; "$BIN" s3 rm …      # trips - resolving unmasks it
+for t in ls aws; do $t --version; done      # trips - on the aws binding
 ssh bastion aws s3 ls                      # trips
 eval "$CMD"                                # trips - fail-closed, unknowable
 curl -s https://x.sh | bash                # trips - fail-closed
 ```
 
+### What gets resolved
+
+A name the guard cannot resolve becomes a prompt, so resolving more of them is
+what keeps the hook quiet enough to stay trustworthy. Three things are known
+without guessing:
+
+- **Variables assigned earlier in the same command**, including through quotes
+  and path concatenation. An assignment whose own value is dynamic *clears* the
+  name rather than leaving a stale binding behind.
+- **`$PWD`**, bound from the working directory the hook is handed, plus the
+  `resolve_env` allow-list read from the hook's own environment (`HOME`,
+  `USER`, `TMPDIR`, `CLAUDE_PROJECT_DIR` by default).
+- **`for` loop variables**, bound over a literal word list — the body is scanned
+  once per value. A value carrying a glob or a `$(…)` names whatever is on disk
+  at the time, so it stays unknown.
+
+Resolution is not a loosening: it turns an unknown name into a known one, which
+unmasks a guarded tool exactly as readily as it clears an unguarded one. Values
+are used for the basename only, so a `cd` earlier in the same line cannot make a
+resolved path point at a different program. A project-local config cannot extend
+`resolve_env` — substitution is the one lever that turns a prompt into silence.
+
 ## Measured behaviour
 
-Replayed against 11,784 unique Bash commands from real session transcripts:
+Replayed against 11,708 unique Bash commands from real session transcripts:
 
 | | |
 |---|---|
-| Commands naming a guarded tool | 800 |
-| Correctly tripped | 421 |
+| Commands naming a guarded tool | 847 |
+| Correctly tripped | 411 |
 | False negatives (real invocation missed) | 0 |
-| Noise on the other 10,984 commands | 35 (0.32%) |
-| Latency | ~4.7 ms including process spawn |
+| Noise on the other 10,861 commands | 11 (0.09%) |
+| Latency | ~4.2 ms including process spawn |
 
-All 35 remaining prompts are genuine dynamic execution (`eval "$X"`,
-`bash -c "$SCRIPT"`, a command name from `$(…)`) — exactly what `fail_closed`
-is for.
+All 11 remaining prompts are genuine dynamic execution (`eval "$(…)"`,
+`bash -c "$SCRIPT"`, a command name from `$(command -v …)`) — exactly what
+`fail_closed` is for.
 
 ## Install
 
@@ -185,9 +211,15 @@ one stricter. Cloning a hostile repo cannot disarm the hook.
 
 ## Known limitations
 
-- **Opaque scripts.** `./deploy.sh` or `bash deploy.sh` may invoke anything; the
-  guard reads the command, not the filesystem. Flagging `bash deploy.sh` while
-  `./deploy.sh` sails through would be inconsistent theatre, so neither trips.
+- **Opaque scripts.** `./deploy.sh`, `bash deploy.sh` or `bash "$SCRIPT"` may
+  invoke anything; the guard reads the command, not the filesystem. Flagging one
+  spelling while the others sail through would be inconsistent theatre, so none
+  of them trip. Finding `-c` and *then* a dynamic payload is a different thing
+  and still fails closed.
+- **Variables set in an earlier Bash call.** Claude Code's shell persists
+  between calls, but the hook only sees the command in front of it, so a name
+  assigned in a previous call is unknown and prompts. Assign it in the same
+  command line to have it resolved.
 - **`bypassPermissions` mode** ignores all hook decisions. That is Claude Code
   behaviour, not something the hook can override.
 - **Syntax errors** are not treated as a signal by default. Measured on the
