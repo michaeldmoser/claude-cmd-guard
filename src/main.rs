@@ -92,11 +92,12 @@ fn doctor() -> ExitCode {
 }
 
 fn check(command: &str) -> ExitCode {
-    let loaded = config::load(None);
+    let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+    let loaded = config::load(cwd.as_deref());
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
-    let report = scan::scan(command, &loaded.config);
+    let report = scan::scan_in(command, &loaded.config, cwd.as_deref());
     match (report.action(), report.withheld()) {
         (Some(action), _) => println!("{}: {}", action.as_str(), report.reason()),
         (None, Some(why)) => println!("defer: {why}"),
@@ -123,7 +124,7 @@ fn hook() -> ExitCode {
 
     let cwd = payload.get("cwd").and_then(|v| v.as_str());
     let loaded = config::load(cwd);
-    let report = scan::scan(command, &loaded.config);
+    let report = scan::scan_in(command, &loaded.config, cwd);
     audit::write(&loaded.config, &report, command, &payload);
 
     let Some(action) = report.action() else {

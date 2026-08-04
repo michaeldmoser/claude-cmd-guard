@@ -53,6 +53,20 @@ unresolved_action = "ask"
 # so leaving this off costs no detection. Turn it on for maximum paranoia.
 flag_syntax_errors = false
 
+# Variables the hook may substitute before matching. `$PWD` is always bound
+# from the working directory the hook is handed, and these are read from the
+# hook's own environment, which is the one Claude Code will run the command in.
+#
+# This is what keeps `RK="$PWD/bin/tool"; "$RK" run` from being reported as a
+# name built at runtime. Resolving can only turn an unknown name into a known
+# one, so it never hides a guarded tool — it reveals one. Values are used for
+# the basename only, so a `cd` earlier in the same command line cannot make a
+# resolved path point at a different program.
+#
+# A project-local config cannot extend this list: substitution is the one
+# lever that turns a prompt into silence.
+resolve_env = ["HOME", "USER", "TMPDIR", "CLAUDE_PROJECT_DIR"]
+
 
 # ── Benign helpers ──────────────────────────────────────────────────────────
 # An `allow` decision approves the WHOLE Bash call, not just the guarded part,

@@ -89,6 +89,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub benign_commands: Vec<String>,
     #[serde(default)]
+    pub resolve_env: Vec<String>,
+    #[serde(default)]
     pub log_path: Option<String>,
     #[serde(default)]
     pub log_redact_flags: Vec<String>,
@@ -112,6 +114,9 @@ pub struct Config {
     /// Read-only helpers a guarded command may be composed with while still
     /// qualifying for an outright allow. See `Report::unvetted`.
     pub benign: HashSet<String>,
+    /// Variables substituted from the hook's own environment before matching.
+    /// `PWD` is always bound from the reported working directory as well.
+    pub resolve_env: Vec<String>,
     pub log_path: Option<String>,
     pub log_redact_flags: Vec<String>,
 }
@@ -135,6 +140,7 @@ impl Config {
             wrappers: raw.wrappers.into_iter().map(|w| (w.name.clone(), w)).collect(),
             shells: raw.shells.into_iter().map(|s| (s.name.clone(), s)).collect(),
             benign: raw.benign_commands.into_iter().collect(),
+            resolve_env: raw.resolve_env,
             log_path: raw.log_path,
             log_redact_flags: raw.log_redact_flags,
         }
@@ -159,6 +165,11 @@ impl Config {
             cfg.shells.entry(name).or_insert(s);
         }
         cfg.benign.extend(defaults.benign);
+        for name in defaults.resolve_env {
+            if !cfg.resolve_env.contains(&name) {
+                cfg.resolve_env.push(name);
+            }
+        }
         if cfg.guarded.is_empty() {
             cfg.guarded = defaults.guarded;
         }

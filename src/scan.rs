@@ -14,6 +14,10 @@ type Env = HashMap<String, String>;
 /// than any real CLI needs (`aws s3api list-objects` is two).
 const MAX_SUBCOMMAND_DEPTH: usize = 4;
 
+/// Bounds the body rescans a `for` loop can cost. Past this the loop is left
+/// unresolved, which is only the behaviour it had before binding existed.
+const MAX_LOOP_VALUES: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
     Guarded {
@@ -232,6 +236,13 @@ fn literal_of(node: Node, src: &[u8], env: &Env) -> Token {
     }
 }
 
+/// A `for` value carrying glob or brace metacharacters expands against the
+/// filesystem, so it names whatever is on disk rather than itself.
+fn loop_value(node: Node, src: &[u8], env: &Env) -> Token {
+    let v = literal_of(node, src, env)?;
+    (!v.contains(['*', '?', '[', '{', '~'])).then_some(v)
+}
+
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s)
 }
@@ -399,7 +410,10 @@ impl<'a> Scanner<'a> {
             self.unresolved("command contains a syntax error");
         }
 
-        let src = source.as_bytes();
+        self.walk(root, source.as_bytes(), depth);
+    }
+
+    fn walk(&mut self, root: Node, src: &[u8], depth: usize) {
         let mut cursor = root.walk();
         // Pre-order, source order, so an assignment is recorded before the
         // command that expands it.
@@ -410,11 +424,59 @@ impl<'a> Scanner<'a> {
                 "pipeline" => self.handle_pipeline(node, src),
                 "redirected_statement" => self.handle_redirect(node, src, depth),
                 "variable_assignment" => self.record_assignment(node, src),
+                // Handled bodies are walked per binding, so skip the descent
+                // that would otherwise scan them again unbound.
+                "for_statement" if self.handle_for(node, src, depth) => continue,
                 _ => {}
             }
             let children: Vec<Node> = node.children(&mut cursor).collect();
             stack.extend(children.into_iter().rev());
         }
+    }
+
+    /// A `for` loop over a literal word list is statically enumerable, so the
+    /// body is scanned once per binding. Without this every `$f` inside the
+    /// loop looks like a name built at runtime, which was the single largest
+    /// source of false prompts after `$PWD`. It also sharpens detection: a
+    /// loop over tool names that includes a guarded one now trips.
+    fn handle_for(&mut self, node: Node, src: &[u8], depth: usize) -> bool {
+        let (Some(var), Some(body)) = (
+            node.child_by_field_name("variable"),
+            node.child_by_field_name("body"),
+        ) else {
+            return false;
+        };
+        let Ok(name) = var.utf8_text(src) else {
+            return false;
+        };
+
+        let mut cursor = node.walk();
+        let values: Vec<Token> = node
+            .children_by_field_name("value", &mut cursor)
+            .map(|v| loop_value(v, src, &self.env))
+            .collect();
+        // No word list at all means `for f; do …` over "$@", which is not
+        // enumerable from the source.
+        if values.is_empty() || values.len() > MAX_LOOP_VALUES {
+            return false;
+        }
+
+        let outer = self.env.get(name).cloned();
+        for value in values {
+            self.bind(name, value);
+            self.walk(body, src, depth);
+        }
+        self.bind(name, outer);
+        true
+    }
+
+    /// An unresolvable value must clear any earlier binding rather than leave
+    /// a stale one to be substituted for it.
+    fn bind(&mut self, name: &str, value: Token) {
+        match value {
+            Some(v) => self.env.insert(name.to_string(), v),
+            None => self.env.remove(name),
+        };
     }
 
     /// Only statement-level assignments persist. A command prefix such as
@@ -430,13 +492,11 @@ impl<'a> Scanner<'a> {
         ) else {
             return;
         };
-        let (Ok(name), Some(value)) = (
-            name.utf8_text(src),
-            literal_of(value, src, &self.env),
-        ) else {
+        let Ok(name) = name.utf8_text(src) else {
             return;
         };
-        self.env.insert(name.to_string(), value);
+        let value = literal_of(value, src, &self.env);
+        self.bind(name, value);
     }
 
     fn handle_command(&mut self, node: Node, src: &[u8], depth: usize) {
@@ -619,10 +679,33 @@ impl Report {
 }
 
 pub fn scan(command: &str, cfg: &Config) -> Report {
+    scan_in(command, cfg, None)
+}
+
+/// Seed the variables the hook can legitimately know before scanning. `$PWD`
+/// alone accounted for the largest share of false prompts, and the hook is
+/// told the working directory outright — a path built from it is no more
+/// unknowable than one written literally.
+fn seed_env(cfg: &Config, cwd: Option<&str>) -> Env {
+    let mut env = Env::new();
+    for name in &cfg.resolve_env {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            env.insert(name.clone(), value);
+        }
+    }
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+        env.insert("PWD".to_string(), dir.to_string());
+    }
+    env
+}
+
+pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
     let mut scanner = Scanner {
         cfg,
         findings: Vec::new(),
-        env: Env::new(),
+        env: seed_env(cfg, cwd),
         plain_commands: Vec::new(),
     };
     scanner.scan_source(command, 0);

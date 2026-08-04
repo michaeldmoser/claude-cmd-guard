@@ -1,5 +1,5 @@
 use claude_cmd_guard::config::{Action, Config};
-use claude_cmd_guard::scan::scan;
+use claude_cmd_guard::scan::{scan, scan_in};
 
 /// The shape tests below are about DETECTION — can the scanner see a guarded
 /// invocation through this syntax — which is a separate question from what
@@ -201,6 +201,59 @@ fn variables_assigned_in_the_same_script_resolve() {
     // Still unknowable when nothing assigns it.
     assert_trips(r#"$AWS_BIN s3 ls"#);
     assert_trips(r#"A=$(pick-tool); $A s3 ls"#);
+
+    // An unresolvable value clears the old binding rather than leaving a stale
+    // one to stand in for it.
+    assert_trips(r#"D=/srv/safe; D=$(mktemp -d); $D/x"#);
+}
+
+/// `$PWD` and the exported environment are things the hook is told outright,
+/// so a path built from them is no less knowable than one written literally.
+#[test]
+fn the_known_environment_resolves() {
+    let cfg = cfg();
+    let quiet = |c: &str| {
+        let r = scan_in(c, &cfg, Some("/srv/repo"));
+        assert!(
+            r.action().is_none(),
+            "expected no finding for {c:?}, got {}",
+            r.reason()
+        );
+    };
+    let trips = |c: &str| {
+        assert!(
+            scan_in(c, &cfg, Some("/srv/repo")).action().is_some(),
+            "expected a finding for {c:?}"
+        );
+    };
+
+    quiet(r#"RK="$PWD/bin/review-kit"; "$RK" detect-ticket-source"#);
+    quiet(r#"export REVIEW_KIT="$PWD/bin/review-kit" && "$REVIEW_KIT" status"#);
+    quiet(r#"bash "$PWD/scripts/deploy.sh""#);
+
+    // Substitution unmasks a guarded tool as readily as it clears a benign one.
+    trips(r#"BIN="$PWD/vendor/aws"; "$BIN" s3 rm s3://b/k"#);
+
+    // With no working directory to substitute there is nothing to resolve.
+    assert!(scan(r#""$PWD/bin/review-kit" run"#, &cfg).action().is_some());
+}
+
+/// A `for` over a literal word list is enumerable from the source, so the body
+/// is scanned once per binding rather than written off as a runtime unknown.
+#[test]
+fn for_loop_variables_bind_to_their_word_list() {
+    assert_quiet(r#"for f in a.sh b.sh; do bash -n "$f"; done"#);
+    assert_quiet(r#"for d in src tests; do ls "$d"; done"#);
+
+    // Enumerating the list sharpens detection rather than dulling it.
+    assert_trips(r#"for t in ls aws; do $t --version; done"#);
+
+    // A glob or a substitution names whatever is on disk at the time.
+    assert_trips(r#"for f in *.sh; do $f; done"#);
+    assert_trips(r#"for f in $(ls); do $f; done"#);
+
+    // The binding must not outlive the loop it came from.
+    assert_trips(r#"for t in ls; do echo "$t"; done; $t s3 ls"#);
 }
 
 #[test]
