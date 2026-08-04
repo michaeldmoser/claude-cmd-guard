@@ -256,6 +256,21 @@ fn for_loop_variables_bind_to_their_word_list() {
     assert_trips(r#"for t in ls; do echo "$t"; done; $t s3 ls"#);
 }
 
+/// `bash "$script"` runs an opaque script, which the guard has never claimed to
+/// see into — it reads the command, not the filesystem. Tripping there while
+/// `bash deploy.sh` sails through would be inconsistent theatre.
+#[test]
+fn an_opaque_script_argument_is_not_a_dynamic_payload() {
+    assert_quiet(r#"bash deploy.sh"#);
+    assert_quiet(r#"bash "$SCRIPT""#);
+    assert_quiet(r#"for f in x.sh y.sh; do bash -n "$f"; done"#);
+
+    // Finding the command flag and *then* a dynamic payload is a different
+    // thing, and still fails closed.
+    assert_trips(r#"bash -c "$SCRIPT""#);
+    assert_trips(r#"eval "$CMD""#);
+}
+
 #[test]
 fn fail_closed_can_be_switched_off() {
     let permissive = Config::parse(

@@ -357,9 +357,12 @@ fn find_shell_payload(rest: &[Token], flags: &[String]) -> Wrapped {
         return Wrapped::NotFound;
     }
     for (i, t) in rest.iter().enumerate() {
-        let Some(text) = t.as_deref() else {
-            return Wrapped::Dynamic;
-        };
+        // A dynamic operand with no command flag anywhere is `bash "$script"`,
+        // which is the opaque-script case: the guard reads the command, not
+        // the filesystem, so it stays as quiet here as it does for
+        // `bash deploy.sh`. Finding the flag and *then* a dynamic payload is a
+        // different thing entirely, and is still reported by the caller.
+        let Some(text) = t.as_deref() else { continue };
         if flags.iter().any(|f| flag_matches(f, text)) {
             return if i + 1 < rest.len() {
                 Wrapped::At(i + 1)
