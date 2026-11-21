@@ -50,6 +50,17 @@ pub struct Guarded {
     /// scan does not mistake a flag's value for the subcommand.
     #[serde(default)]
     pub value_flags: Vec<String>,
+    #[serde(default)]
+    pub ask_flags: Vec<FlagRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlagRule {
+    pub subcommand: String,
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub safe_values: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -196,6 +207,7 @@ impl Config {
                     // not be able to widen what gets auto-approved.
                     existing.deny.extend(g.deny.clone());
                     existing.ask.extend(g.ask.clone());
+                    existing.ask_flags.extend(g.ask_flags.clone());
                 })
                 .or_insert_with(|| Guarded { allow: Vec::new(), ..g });
         }

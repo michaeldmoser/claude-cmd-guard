@@ -172,6 +172,29 @@ A deferred command still blocks an outright allow, so
 approving both. A project config can tighten `defer` to `ask` but cannot
 loosen `ask` to `defer`.
 
+### `ask_flags` gate on flags anywhere in the call
+
+Subcommand patterns only see the leading operands, so they cannot tell
+`glab api projects/1` from `glab api projects/1 -X DELETE`. An `ask_flags`
+rule scans every argument of a matching subcommand and turns an `allow` or
+`defer` into `ask` when one of its flags appears — alone, as `--flag=value`,
+attached (`-XPOST`) or inside a short-option cluster (`-iX`):
+
+```toml
+[[guarded]]
+name = "glab"
+allow = ["api *"]
+
+[[guarded.ask_flags]]
+subcommand = "api"
+flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
+safe_values = { "-X" = ["GET", "HEAD"], "--method" = ["GET", "HEAD"] }
+```
+
+A flag listed in `safe_values` passes only with one of those values, compared
+case-insensitively. A missing value, or any argument built at runtime, asks.
+The reason names the flag, never its value. A project config can add rules.
+
 ## Decision log
 
 `log_path` appends one JSONL record per decision, `0600`, only for calls that

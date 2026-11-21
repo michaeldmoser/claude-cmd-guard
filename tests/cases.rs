@@ -510,6 +510,105 @@ action = "defer"
     assert_eq!(scan("gh pr view 1", &c).action(), Some(Action::Ask));
 }
 
+fn glab_cfg() -> Config {
+    Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+value_flags = ["-R", "--repo"]
+allow = ["api *", "mr view"]
+[[guarded.ask_flags]]
+subcommand = "api"
+flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
+safe_values = { "-X" = ["GET", "HEAD"], "--method" = ["GET", "HEAD"] }
+"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn ask_flags_let_reads_through_and_ask_for_writes() {
+    let c = glab_cfg();
+    for read in [
+        "glab api projects/1/issues",
+        "glab api projects/1/issues --paginate -i",
+        "glab api projects/1/issues -X GET",
+        "glab api projects/1/issues -X get",
+        "glab api projects/1/issues -XGET",
+        "glab api projects/1/issues -iX HEAD",
+        "glab api projects/1/issues --method=GET",
+        "glab api projects/1/issues --method GET --paginate",
+        "glab -R a/b api projects/1/issues -H 'Accept: x'",
+        "glab api 'projects/1/merge_requests?state=opened' | jq '.[].iid'",
+    ] {
+        assert_eq!(scan(read, &c).action(), Some(Action::Allow), "{read}");
+    }
+    for write in [
+        "glab api projects/1/issues -X POST",
+        "glab api projects/1/issues -XPOST",
+        "glab api projects/1/issues -iXDELETE",
+        "glab api projects/1/issues -iX PUT",
+        "glab api projects/1/issues --method=PATCH",
+        "glab api projects/1/issues --method DELETE",
+        "glab api projects/1/issues -f title=x",
+        "glab api projects/1/issues -ftitle=x",
+        "glab api projects/1/issues -F confidential=true",
+        "glab api projects/1/issues --field title=x",
+        "glab api projects/1/issues --raw-field=title=x",
+        "glab api projects/1/issues --input body.json",
+        "glab api projects/1/issues -X GET -f title=x",
+        "glab api projects/1/issues -X",
+        "glab api graphql -f query='{ currentUser { id } }'",
+        "glab api projects/1/issues -X \"$METHOD\"",
+        "glab api projects/1/issues $EXTRA",
+        "glab api projects/1/access_tokens/2 -X DELETE && echo done",
+    ] {
+        assert_eq!(scan(write, &c).action(), Some(Action::Ask), "{write}");
+    }
+}
+
+#[test]
+fn ask_flags_only_apply_to_their_subcommand_and_never_loosen() {
+    let c = glab_cfg();
+    assert_eq!(scan("glab mr view 1 -F json", &c).action(), Some(Action::Allow));
+    let mut strict = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+deny = ["api *"]
+"#,
+    )
+    .unwrap();
+    strict.merge_project_for_test(glab_cfg());
+    assert_eq!(scan("glab api projects/1 -X GET", &strict).action(), Some(Action::Deny));
+    assert_eq!(scan("glab api projects/1 -X POST", &strict).action(), Some(Action::Deny));
+}
+
+#[test]
+fn a_project_config_can_add_ask_flags() {
+    let mut c = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+allow = ["api *"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(scan("glab api projects/1 -X POST", &c).action(), Some(Action::Allow));
+    c.merge_project_for_test(glab_cfg());
+    assert_eq!(scan("glab api projects/1 -X POST", &c).action(), Some(Action::Ask));
+    assert_eq!(scan("glab api projects/1", &c).action(), Some(Action::Allow));
+}
+
+#[test]
+fn ask_flag_reasons_never_carry_flag_values() {
+    let r = scan("glab api projects/1 -f token=hunter2", &glab_cfg());
+    assert!(r.reason().contains("rule `-f on api`"), "{}", r.reason());
+    assert!(!r.reason().contains("hunter2"), "{}", r.reason());
+}
+
 #[test]
 fn shipped_subcommand_defaults_are_sane() {
     let c = Config::defaults();

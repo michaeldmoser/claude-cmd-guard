@@ -170,6 +170,63 @@ fn resolve_subcommand(g: &crate::config::Guarded, path: &[String]) -> (Action, O
 /// A single shell token, or `None` when its value is only known at runtime.
 type Token = Option<String>;
 
+fn flag_escalation(g: &crate::config::Guarded, path: &[String], rest: &[Token]) -> Option<String> {
+    g.ask_flags
+        .iter()
+        .filter(|rule| subcommand_matches(&rule.subcommand, path))
+        .find_map(|rule| first_flag_hit(rule, rest).map(|hit| format!("{hit} on {}", rule.subcommand)))
+}
+
+fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token]) -> Option<String> {
+    let is_safe = |flag: &str, value: Option<&str>| {
+        rule.safe_values
+            .get(flag)
+            .zip(value)
+            .is_some_and(|(ok, v)| ok.iter().any(|s| s.eq_ignore_ascii_case(v)))
+    };
+    let next_value = |i: usize| rest.get(i + 1).and_then(|t| t.as_deref());
+    let mut i = 0;
+    while i < rest.len() {
+        let Some(text) = rest[i].as_deref() else {
+            return Some("an argument built at runtime".to_string());
+        };
+        i += 1;
+        if let Some(long) = text.strip_prefix("--").filter(|l| !l.is_empty()) {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (format!("--{n}"), Some(v)),
+                None => (text.to_string(), None),
+            };
+            if !rule.flags.contains(&name) {
+                continue;
+            }
+            let value = attached.or_else(|| next_value(i - 1));
+            if !is_safe(&name, value) {
+                return Some(name);
+            }
+            if attached.is_none() {
+                i += 1;
+            }
+        } else if let Some(cluster) = text.strip_prefix('-').filter(|c| !c.is_empty() && !c.starts_with('-')) {
+            for (pos, c) in cluster.char_indices() {
+                let flag = format!("-{c}");
+                if !rule.flags.contains(&flag) {
+                    continue;
+                }
+                let remainder = &cluster[pos + c.len_utf8()..];
+                let value = if remainder.is_empty() { next_value(i - 1) } else { Some(remainder) };
+                if !is_safe(&flag, value) {
+                    return Some(flag);
+                }
+                if remainder.is_empty() {
+                    i += 1;
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Resolves `$NAME` and `${NAME}` only. Anything with a modifier, such as
 /// `${NAME:-default}`, stays unknown.
 fn resolve_expansion(node: Node, src: &[u8], env: &Env) -> Token {
@@ -528,7 +585,13 @@ impl<'a> Scanner<'a> {
 
             if let Some(g) = self.cfg.guarded.get(&name) {
                 let subcommand = subcommand_path(rest, &g.value_flags);
-                let (action, matched) = resolve_subcommand(g, &subcommand);
+                let (mut action, mut matched) = resolve_subcommand(g, &subcommand);
+                if action < Action::Ask
+                    && let Some(hit) = flag_escalation(g, &subcommand, rest)
+                {
+                    action = Action::Ask;
+                    matched = Some(hit);
+                }
                 self.findings.push(Finding::Guarded {
                     name,
                     action,
