@@ -52,6 +52,8 @@ pub struct Guarded {
     pub value_flags: Vec<String>,
     #[serde(default)]
     pub ask_flags: Vec<FlagRule>,
+    #[serde(default)]
+    pub help_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -209,7 +211,7 @@ impl Config {
                     existing.ask.extend(g.ask.clone());
                     existing.ask_flags.extend(g.ask_flags.clone());
                 })
-                .or_insert_with(|| Guarded { allow: Vec::new(), ..g });
+                .or_insert_with(|| Guarded { allow: Vec::new(), help_flags: Vec::new(), ..g });
         }
         for (name, w) in other.wrappers {
             self.wrappers.entry(name).or_insert(w);

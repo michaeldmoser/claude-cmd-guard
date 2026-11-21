@@ -170,6 +170,23 @@ fn resolve_subcommand(g: &crate::config::Guarded, path: &[String]) -> (Action, O
 /// A single shell token, or `None` when its value is only known at runtime.
 type Token = Option<String>;
 
+fn asks_for_help(g: &crate::config::Guarded, rest: &[Token]) -> bool {
+    if g.help_flags.is_empty() || rest.iter().any(Option::is_none) {
+        return false;
+    }
+    let takes_value = |t: &str| {
+        g.value_flags.iter().any(|f| f == t) || g.ask_flags.iter().any(|r| r.flags.iter().any(|f| f == t))
+    };
+    rest.iter().enumerate().any(|(i, t)| {
+        let t = t.as_deref().unwrap_or_default();
+        g.help_flags.iter().any(|h| h == t)
+            && !i
+                .checked_sub(1)
+                .and_then(|p| rest[p].as_deref())
+                .is_some_and(takes_value)
+    })
+}
+
 fn flag_escalation(g: &crate::config::Guarded, path: &[String], rest: &[Token]) -> Option<String> {
     g.ask_flags
         .iter()
@@ -586,7 +603,10 @@ impl<'a> Scanner<'a> {
             if let Some(g) = self.cfg.guarded.get(&name) {
                 let subcommand = subcommand_path(rest, &g.value_flags);
                 let (mut action, mut matched) = resolve_subcommand(g, &subcommand);
-                if action < Action::Ask
+                if action < Action::Deny && asks_for_help(g, rest) {
+                    action = Action::Allow;
+                    matched = Some("--help".to_string());
+                } else if action < Action::Ask
                     && let Some(hit) = flag_escalation(g, &subcommand, rest)
                 {
                     action = Action::Ask;

@@ -518,6 +518,9 @@ name = "glab"
 action = "ask"
 value_flags = ["-R", "--repo"]
 allow = ["api *", "mr view"]
+deny = ["repo delete"]
+ask = ["ci run"]
+help_flags = ["--help"]
 [[guarded.ask_flags]]
 subcommand = "api"
 flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
@@ -600,6 +603,46 @@ allow = ["api *"]
     c.merge_project_for_test(glab_cfg());
     assert_eq!(scan("glab api projects/1 -X POST", &c).action(), Some(Action::Ask));
     assert_eq!(scan("glab api projects/1", &c).action(), Some(Action::Allow));
+}
+
+#[test]
+fn help_flags_pass_unless_denied_or_consumed_as_a_value() {
+    let c = glab_cfg();
+    for help in [
+        "glab ci run --help",
+        "glab api projects/1 -X DELETE --help",
+        "glab api --help",
+        "glab auth login --help",
+    ] {
+        assert_eq!(scan(help, &c).action(), Some(Action::Allow), "{help}");
+    }
+    for gated in [
+        "glab api projects/1 --input --help",
+        "glab api projects/1 -f --help",
+        "glab -R --help api projects/1 -X POST",
+        "glab api projects/1 -X POST $EXTRA --help",
+        "glab ci run -h",
+    ] {
+        assert_eq!(scan(gated, &c).action(), Some(Action::Ask), "{gated}");
+    }
+    assert_eq!(scan("glab repo delete a/b --help", &c).action(), Some(Action::Deny));
+}
+
+#[test]
+fn a_project_config_cannot_add_help_flags() {
+    let mut c = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+"#,
+    )
+    .unwrap();
+    c.merge_project_for_test(glab_cfg());
+    assert_eq!(scan("glab ci run --help", &c).action(), Some(Action::Ask));
+    let mut fresh = Config::parse("[[guarded]]\nname = \"aws\"\n").unwrap();
+    fresh.merge_project_for_test(glab_cfg());
+    assert_eq!(scan("glab ci run --help", &fresh).action(), Some(Action::Ask));
 }
 
 #[test]

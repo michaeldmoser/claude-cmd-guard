@@ -195,6 +195,15 @@ A flag listed in `safe_values` passes only with one of those values, compared
 case-insensitively. A missing value, or any argument built at runtime, asks.
 The reason names the flag, never its value. A project config can add rules.
 
+### `help_flags` let help through
+
+`help_flags = ["--help"]` allows any invocation carrying one of those tokens,
+overriding `ask` and `defer` but never `deny`. It does not count when the token
+is the value of a preceding `value_flags` or `ask_flags` flag
+(`--input --help`), or when the call has an argument built at runtime. Only
+list flags the tool always treats as help — cobra-based CLIs such as `glab`
+and `gh` do. A project config cannot add them.
+
 ## Decision log
 
 `log_path` appends one JSONL record per decision, `0600`, only for calls that
