@@ -57,6 +57,7 @@ impl Finding {
                 match matched {
                     Some(p) => s.push_str(&format!(" - {} by rule `{p}`", match action {
                         Action::Allow => "allowed",
+                        Action::Defer => "deferred",
                         Action::Ask => "asked",
                         Action::Deny => "denied",
                     })),
@@ -647,6 +648,9 @@ impl Report {
     /// `None` means stay silent and let the normal permission flow decide.
     pub fn action(&self) -> Option<Action> {
         let action = self.findings.iter().map(Finding::action).max()?;
+        if action == Action::Defer {
+            return None;
+        }
         // A hook `allow` approves the entire Bash call, not just the guarded
         // part, so `aws … && rm -rf x` must never ride in on the allow-list.
         if action == Action::Allow && !self.unvetted.is_empty() {
@@ -668,7 +672,8 @@ impl Report {
 
     /// Why an allow-listed command was withheld from an outright allow.
     pub fn withheld(&self) -> Option<String> {
-        (self.action().is_none() && !self.findings.is_empty()).then(|| {
+        let max = self.findings.iter().map(Finding::action).max();
+        (max == Some(Action::Allow) && !self.unvetted.is_empty()).then(|| {
             format!(
                 "allow-listed, but the call also runs unvetted {}",
                 self.unvetted

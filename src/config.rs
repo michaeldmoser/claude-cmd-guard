@@ -9,6 +9,10 @@ pub const DEFAULT_CONFIG: &str = include_str!("../guard.default.toml");
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
+    /// Make no decision, leaving the call to the normal permission flow. Sits
+    /// above `Allow` so a deferred command can never ride in on another
+    /// command's outright allow.
+    Defer,
     Ask,
     Deny,
 }
@@ -17,6 +21,7 @@ impl Action {
     pub fn as_str(self) -> &'static str {
         match self {
             Action::Allow => "allow",
+            Action::Defer => "defer",
             Action::Ask => "ask",
             Action::Deny => "deny",
         }
@@ -203,6 +208,11 @@ impl Config {
         self.fail_closed |= other.fail_closed;
         self.flag_syntax_errors |= other.flag_syntax_errors;
         self.unresolved_action = self.unresolved_action.max(other.unresolved_action);
+    }
+
+    #[doc(hidden)]
+    pub fn merge_project_for_test(&mut self, other: Config) {
+        self.merge_project(other)
     }
 }
 

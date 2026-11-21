@@ -154,6 +154,24 @@ call is on `benign_commands`; otherwise the hook stays silent and the normal
 permission flow decides. `sed`, `awk`, `tee`, `find` and `git` are off that
 list on purpose — each writes or executes given the right flag.
 
+### `defer` guards one subcommand
+
+`action = "defer"` makes no decision for anything a rule does not match, so
+the normal permission flow handles it exactly as if the tool were unguarded.
+Use it to gate a single dangerous subcommand without taking over the rest:
+
+```toml
+[[guarded]]
+name = "gh"
+action = "defer"
+ask = ["pr merge"]
+```
+
+A deferred command still blocks an outright allow, so
+`aws ec2 describe-instances && gh pr close 1` stays silent rather than
+approving both. A project config can tighten `defer` to `ask` but cannot
+loosen `ask` to `defer`.
+
 ## Decision log
 
 `log_path` appends one JSONL record per decision, `0600`, only for calls that
@@ -189,7 +207,7 @@ every invocation — no rebuild:
 ```toml
 [[guarded]]
 name = "psql"
-action = "deny"           # ask (default) | deny | allow
+action = "deny"           # ask (default) | deny | allow | defer
 reason = "production database"
 ```
 

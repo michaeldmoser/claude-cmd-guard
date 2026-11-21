@@ -463,6 +463,54 @@ fn allow_never_greenlights_a_co_mingled_command() {
 }
 
 #[test]
+fn defer_stays_silent_unless_a_rule_or_another_finding_decides() {
+    let c = Config::parse(
+        r#"
+[[guarded]]
+name = "gh"
+action = "defer"
+ask = ["pr merge"]
+[[guarded]]
+name = "aws"
+action = "ask"
+allow = ["* describe-*"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(scan("gh pr view 1", &c).action(), None);
+    assert_eq!(scan("gh pr view 1", &c).withheld(), None);
+    assert_eq!(scan("gh api repos/a/b/pulls/1 -X PATCH", &c).action(), None);
+    assert_eq!(scan("gh pr merge 1 --merge", &c).action(), Some(Action::Ask));
+    assert_eq!(scan("cd /tmp && gh pr merge 1", &c).action(), Some(Action::Ask));
+
+    assert_eq!(scan("aws ec2 describe-instances && gh pr close 1", &c).action(), None);
+    assert_eq!(scan("aws ec2 run-instances && gh pr view 1", &c).action(), Some(Action::Ask));
+}
+
+#[test]
+fn a_project_config_cannot_loosen_a_tool_to_defer() {
+    let mut c = Config::parse(
+        r#"
+[[guarded]]
+name = "gh"
+action = "ask"
+"#,
+    )
+    .unwrap();
+    c.merge_project_for_test(
+        Config::parse(
+            r#"
+[[guarded]]
+name = "gh"
+action = "defer"
+"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(scan("gh pr view 1", &c).action(), Some(Action::Ask));
+}
+
+#[test]
 fn shipped_subcommand_defaults_are_sane() {
     let c = Config::defaults();
     // read-only work stops prompting

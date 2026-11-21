@@ -101,6 +101,7 @@ fn check(command: &str) -> ExitCode {
     match (report.action(), report.withheld()) {
         (Some(action), _) => println!("{}: {}", action.as_str(), report.reason()),
         (None, Some(why)) => println!("defer: {why}"),
+        (None, None) if !report.findings.is_empty() => println!("defer: {}", report.reason()),
         (None, None) => println!("defer: nothing guarded"),
     }
     ExitCode::SUCCESS
