@@ -195,6 +195,28 @@ A flag listed in `safe_values` passes only with one of those values, compared
 case-insensitively. A missing value, or any argument built at runtime, asks.
 The reason names the flag, never its value. A project config can add rules.
 
+### `templated` operands may carry runtime parts
+
+A runtime value normally ends the subcommand path, so
+`glab api "projects/$P/issues"` cannot match `api *` and asks. `templated`
+names subcommands whose next operand may be partly built at runtime:
+
+```toml
+[[guarded]]
+name = "glab"
+templated = ["api"]
+```
+
+The operand qualifies only when every runtime part is a variable inside double
+quotes, so it stays one word, and it starts with a literal that is not `-`, so
+it cannot be a flag. `"$URL"`, unquoted `$P` and `$(…)` still ask. An `allow`
+pattern must match whatever the runtime parts hold; `deny` and `ask` apply if
+they could match any value, judged from the literal head and tail —
+`"projects/$P/issues"` cannot match `api *merge`, but
+`"projects/1/merge_requests/$X"` can. The operand is also exempt from the
+`ask_flags` runtime-argument rule; every other runtime argument still asks.
+Logs show runtime parts as `…`. A project config cannot add them.
+
 ### `help_flags` let help through
 
 `help_flags = ["--help"]` allows any invocation carrying one of those tokens,

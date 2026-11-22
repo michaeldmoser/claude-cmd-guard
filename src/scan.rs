@@ -121,12 +121,12 @@ pub fn subcommand_matches(pattern: &str, path: &[String]) -> bool {
 /// Collection also stops at the first operand whose value is only known at
 /// runtime, so an unknowable subcommand yields a short path that no `allow`
 /// pattern can match.
-fn subcommand_path(rest: &[Token], value_flags: &[String]) -> Vec<String> {
+fn subcommand_path(rest: &[Token], value_flags: &[String]) -> (Vec<String>, Option<usize>) {
     let mut path = Vec::new();
     let mut i = 0;
     while i < rest.len() && path.len() < MAX_SUBCOMMAND_DEPTH {
         let Some(text) = rest[i].as_deref() else {
-            break;
+            return (path, Some(i));
         };
         if text == "--" {
             i += 1;
@@ -148,19 +148,24 @@ fn subcommand_path(rest: &[Token], value_flags: &[String]) -> Vec<String> {
         path.push(text.to_string());
         i += 1;
     }
-    path
+    (path, None)
 }
 
 /// Deny beats ask beats allow, so a narrow deny can carve an exception out of
 /// a broad allow. Falling through to the tool's own default is what makes an
 /// unknown subcommand safe by construction.
-fn resolve_subcommand(g: &crate::config::Guarded, path: &[String]) -> (Action, Option<String>) {
+fn resolve_subcommand(
+    g: &crate::config::Guarded,
+    path: &[String],
+    template: Option<&Template>,
+) -> (Action, Option<String>) {
     for (patterns, action) in [
         (&g.deny, Action::Deny),
         (&g.ask, Action::Ask),
         (&g.allow, Action::Allow),
     ] {
-        if let Some(p) = patterns.iter().find(|p| subcommand_matches(p, path)) {
+        let must = action == Action::Allow;
+        if let Some(p) = patterns.iter().find(|p| pattern_fits(p, path, template, must)) {
             return (action, Some(p.clone()));
         }
     }
@@ -169,6 +174,115 @@ fn resolve_subcommand(g: &crate::config::Guarded, path: &[String]) -> (Action, O
 
 /// A single shell token, or `None` when its value is only known at runtime.
 type Token = Option<String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Lit(String),
+    Dyn,
+}
+
+type Template = Vec<Part>;
+
+fn pattern_fits(pattern: &str, path: &[String], template: Option<&Template>, must: bool) -> bool {
+    let tokens: Vec<&str> = pattern.split_whitespace().collect();
+    let Some(t) = template.filter(|_| tokens.len() > path.len()) else {
+        return subcommand_matches(pattern, path);
+    };
+    if !tokens.iter().zip(path).all(|(p, s)| glob_token(p, s)) {
+        return false;
+    }
+    if tokens.len() > path.len() + 1 {
+        return !must;
+    }
+    let p = tokens[path.len()];
+    if must { template_always_matches(p, t) } else { template_may_match(p, t) }
+}
+
+fn literal_edges(t: &Template) -> (&str, &str) {
+    fn edge(part: Option<&Part>) -> &str {
+        match part {
+            Some(Part::Lit(s)) => s.as_str(),
+            _ => "",
+        }
+    }
+    (edge(t.first()), edge(t.last()))
+}
+
+fn template_may_match(pattern: &str, t: &Template) -> bool {
+    let (head, tail) = literal_edges(t);
+    let pre = pattern.split('*').next().unwrap_or_default();
+    let suf = pattern.rsplit('*').next().unwrap_or_default();
+    (head.starts_with(pre) || pre.starts_with(head)) && (tail.ends_with(suf) || suf.ends_with(tail))
+}
+
+fn template_always_matches(pattern: &str, t: &Template) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let [pre, middles @ .., suf] = parts.as_slice() else {
+        return false;
+    };
+    if middles.iter().any(|m| !m.is_empty()) {
+        return false;
+    }
+    let (head, tail) = literal_edges(t);
+    head.starts_with(pre) && tail.ends_with(suf)
+}
+
+fn render_template(t: &Template) -> String {
+    t.iter()
+        .map(|p| match p {
+            Part::Lit(s) => s.as_str(),
+            Part::Dyn => "…",
+        })
+        .collect()
+}
+
+fn template_of(node: Node, src: &[u8], env: &Env, quoted: bool) -> Option<Template> {
+    match node.kind() {
+        "simple_expansion" | "expansion" => match resolve_expansion(node, src, env) {
+            Some(v) => Some(vec![Part::Lit(v)]),
+            None => quoted.then(|| vec![Part::Dyn]),
+        },
+        "string" => {
+            let mut out = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "string_content" {
+                    out.push(Part::Lit(unescape_word(child.utf8_text(src).ok()?)));
+                } else {
+                    out.extend(template_of(child, src, env, true)?);
+                }
+            }
+            Some(out)
+        }
+        "concatenation" => {
+            let mut out = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                out.extend(template_of(child, src, env, quoted)?);
+            }
+            Some(out)
+        }
+        _ => literal_of(node, src, env).map(|v| vec![Part::Lit(v)]),
+    }
+}
+
+fn operand_template(node: Node, src: &[u8], env: &Env) -> Option<Template> {
+    let mut out: Template = Vec::new();
+    for part in template_of(node, src, env, false)? {
+        if let Part::Lit(s) = &part {
+            if s.is_empty() {
+                continue;
+            }
+            if let Some(Part::Lit(prev)) = out.last_mut() {
+                prev.push_str(s);
+                continue;
+            }
+        }
+        out.push(part);
+    }
+    let leads_with_literal = matches!(out.first(), Some(Part::Lit(s)) if !s.starts_with('-'));
+    (leads_with_literal && out.contains(&Part::Dyn)).then_some(out)
+}
 
 fn asks_for_help(g: &crate::config::Guarded, rest: &[Token]) -> bool {
     if g.help_flags.is_empty() || rest.iter().any(Option::is_none) {
@@ -187,14 +301,19 @@ fn asks_for_help(g: &crate::config::Guarded, rest: &[Token]) -> bool {
     })
 }
 
-fn flag_escalation(g: &crate::config::Guarded, path: &[String], rest: &[Token]) -> Option<String> {
+fn flag_escalation(
+    g: &crate::config::Guarded,
+    path: &[String],
+    rest: &[Token],
+    templated: Option<usize>,
+) -> Option<String> {
     g.ask_flags
         .iter()
         .filter(|rule| subcommand_matches(&rule.subcommand, path))
-        .find_map(|rule| first_flag_hit(rule, rest).map(|hit| format!("{hit} on {}", rule.subcommand)))
+        .find_map(|rule| first_flag_hit(rule, rest, templated).map(|hit| format!("{hit} on {}", rule.subcommand)))
 }
 
-fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token]) -> Option<String> {
+fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Option<usize>) -> Option<String> {
     let is_safe = |flag: &str, value: Option<&str>| {
         rule.safe_values
             .get(flag)
@@ -205,6 +324,10 @@ fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token]) -> Option<Stri
     let mut i = 0;
     while i < rest.len() {
         let Some(text) = rest[i].as_deref() else {
+            if templated == Some(i) {
+                i += 1;
+                continue;
+            }
             return Some("an argument built at runtime".to_string());
         };
         i += 1;
@@ -335,19 +458,29 @@ fn is_assignment(s: &str) -> bool {
 
 /// Collect a command node's own name plus its argument tokens, in order.
 fn command_tokens(node: Node, src: &[u8], env: &Env) -> Vec<Token> {
+    command_words(node, src, env).0
+}
+
+fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<Template>>) {
     let mut tokens = Vec::new();
+    let mut templates = Vec::new();
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
             if matches!(cursor.field_name(), Some("name") | Some("argument")) {
-                tokens.push(literal_of(cursor.node(), src, env));
+                let token = literal_of(cursor.node(), src, env);
+                templates.push(match token {
+                    Some(_) => None,
+                    None => operand_template(cursor.node(), src, env),
+                });
+                tokens.push(token);
             }
             if !cursor.goto_next_sibling() {
                 break;
             }
         }
     }
-    tokens
+    (tokens, templates)
 }
 
 enum Wrapped {
@@ -578,14 +711,21 @@ impl<'a> Scanner<'a> {
     }
 
     fn handle_command(&mut self, node: Node, src: &[u8], depth: usize) {
-        let tokens = command_tokens(node, src, &self.env);
-        self.analyze(&tokens, depth, Vec::new());
+        let (tokens, templates) = command_words(node, src, &self.env);
+        self.analyze(&tokens, &templates, depth, Vec::new());
     }
 
     /// Resolve an invocation, following wrapper chains until it reaches
     /// something guarded, a shell payload, or a dead end.
-    fn analyze(&mut self, tokens: &[Token], depth: usize, mut chain: Vec<String>) {
+    fn analyze(
+        &mut self,
+        tokens: &[Token],
+        templates: &[Option<Template>],
+        depth: usize,
+        mut chain: Vec<String>,
+    ) {
         let mut tokens = tokens;
+        let mut templates = templates;
         loop {
             let Some((head, rest)) = tokens.split_first() else {
                 return;
@@ -601,16 +741,28 @@ impl<'a> Scanner<'a> {
             chain.push(name.clone());
 
             if let Some(g) = self.cfg.guarded.get(&name) {
-                let subcommand = subcommand_path(rest, &g.value_flags);
-                let (mut action, mut matched) = resolve_subcommand(g, &subcommand);
+                let (mut subcommand, stop) = subcommand_path(rest, &g.value_flags);
+                let templated = stop
+                    .filter(|_| {
+                        g.templated.iter().any(|p| {
+                            p.split_whitespace().count() == subcommand.len()
+                                && subcommand_matches(p, &subcommand)
+                        })
+                    })
+                    .and_then(|i| Some((i, templates.get(i + 1)?.as_ref()?)));
+                let (mut action, mut matched) =
+                    resolve_subcommand(g, &subcommand, templated.map(|(_, t)| t));
                 if action < Action::Deny && asks_for_help(g, rest) {
                     action = Action::Allow;
                     matched = Some("--help".to_string());
                 } else if action < Action::Ask
-                    && let Some(hit) = flag_escalation(g, &subcommand, rest)
+                    && let Some(hit) = flag_escalation(g, &subcommand, rest, templated.map(|(i, _)| i))
                 {
                     action = Action::Ask;
                     matched = Some(hit);
+                }
+                if let Some((_, t)) = templated {
+                    subcommand.push(render_template(t));
                 }
                 self.findings.push(Finding::Guarded {
                     name,
@@ -627,6 +779,7 @@ impl<'a> Scanner<'a> {
                 match find_wrapped(rest, w) {
                     Wrapped::At(i) => {
                         tokens = &rest[i..];
+                        templates = &templates[i + 1..];
                         continue;
                     }
                     Wrapped::Dynamic => {

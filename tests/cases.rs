@@ -645,6 +645,117 @@ action = "ask"
     assert_eq!(scan("glab ci run --help", &fresh).action(), Some(Action::Ask));
 }
 
+fn templated_cfg() -> Config {
+    Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+value_flags = ["-R", "--repo"]
+templated = ["api"]
+allow = ["api *", "mr view"]
+ask = ["api *merge", "api *pipeline"]
+deny = ["api *access_tokens"]
+[[guarded.ask_flags]]
+subcommand = "api"
+flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
+safe_values = { "-X" = ["GET", "HEAD"], "--method" = ["GET", "HEAD"] }
+"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_templated_operand_may_carry_quoted_runtime_parts() {
+    let c = templated_cfg();
+    for read in [
+        r#"glab api "projects/$P/merge_requests/2""#,
+        r#"glab api "projects/${P}/merge_requests/$MR/approval_state""#,
+        r#"glab api projects/"$P"/issues"#,
+        r#"glab api "projects/$P/issues" --paginate"#,
+        r#"glab api "projects/$P/issues" -X GET"#,
+        r#"glab -R a/b api "projects/$P/issues""#,
+        r#"glab api "projects/$P/merge_requests?state=opened" | jq '.[].iid'"#,
+    ] {
+        assert_eq!(scan(read, &c).action(), Some(Action::Allow), "{read}");
+    }
+}
+
+#[test]
+fn a_templated_operand_never_hides_a_write_or_a_flag() {
+    let c = templated_cfg();
+    for gated in [
+        r#"glab api "projects/$P/issues" -X POST"#,
+        r#"glab api "projects/$P/issues" -f title=x"#,
+        r#"glab api "projects/$P/issues" -H "$H""#,
+        r#"glab api "projects/$P/issues" $EXTRA"#,
+        r#"glab api "$URL""#,
+        r#"glab api "-X$M" projects/1"#,
+        r#"glab api projects/$P/issues"#,
+        r#"glab api "projects/$(cat id)/issues""#,
+        r#"glab api "projects/$P/merge_requests/2/merge" -X PUT"#,
+        r#"glab api "projects/$P/merge_requests/2/merge""#,
+        r#"glab api "projects/$P/pipeline""#,
+    ] {
+        assert_eq!(scan(gated, &c).action(), Some(Action::Ask), "{gated}");
+    }
+    assert_eq!(
+        scan(r#"glab api "projects/$P/access_tokens""#, &c).action(),
+        Some(Action::Deny)
+    );
+    assert_eq!(
+        scan(r#"glab api "projects/1/merge_requests/$WHAT""#, &c).action(),
+        Some(Action::Deny)
+    );
+}
+
+#[test]
+fn runtime_parts_still_ask_where_the_operand_is_not_templated() {
+    assert_eq!(
+        scan(r#"glab api "projects/$P/issues""#, &glab_cfg()).action(),
+        Some(Action::Ask)
+    );
+    let c = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+templated = ["api"]
+allow = ["api *", "issue view"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(scan(r#"glab issue "list/$X""#, &c).action(), Some(Action::Ask));
+}
+
+#[test]
+fn a_project_config_cannot_add_templated_operands() {
+    let mut c = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+allow = ["api *"]
+"#,
+    )
+    .unwrap();
+    c.merge_project_for_test(templated_cfg());
+    assert_eq!(scan(r#"glab api "projects/$P/issues""#, &c).action(), Some(Action::Ask));
+    let mut fresh = Config::parse("[[guarded]]\nname = \"aws\"\n").unwrap();
+    fresh.merge_project_for_test(templated_cfg());
+    assert_eq!(scan(r#"glab api "projects/$P/issues""#, &fresh).action(), Some(Action::Ask));
+}
+
+#[test]
+fn a_templated_operand_is_reported_with_its_runtime_parts_marked() {
+    let r = scan(r#"glab api "projects/$P/merge_requests/2""#, &templated_cfg());
+    assert!(
+        r.reason().contains("`glab api projects/…/merge_requests/2` invoked - allowed by rule `api *`"),
+        "{}",
+        r.reason()
+    );
+}
+
 #[test]
 fn ask_flag_reasons_never_carry_flag_values() {
     let r = scan("glab api projects/1 -f token=hunter2", &glab_cfg());
