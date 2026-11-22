@@ -99,12 +99,24 @@ fn check(command: &str) -> ExitCode {
     }
     let report = scan::scan_in(command, &loaded.config, cwd.as_deref());
     match (report.action(), report.withheld()) {
-        (Some(action), _) => println!("{}: {}", action.as_str(), report.reason()),
+        (Some(action), _) => println!("{}", format_reasons(action.as_str(), &report.reasons())),
         (None, Some(why)) => println!("defer: {why}"),
-        (None, None) if !report.findings.is_empty() => println!("defer: {}", report.reason()),
+        (None, None) if !report.findings.is_empty() => {
+            println!("{}", format_reasons("defer", &report.reasons()))
+        }
         (None, None) => println!("defer: nothing guarded"),
     }
     ExitCode::SUCCESS
+}
+
+fn format_reasons(label: &str, reasons: &[String]) -> String {
+    match reasons {
+        [one] => format!("{label}: {one}"),
+        many => std::iter::once(format!("{label}:"))
+            .chain(many.iter().map(|r| format!("  • {r}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 fn hook() -> ExitCode {
@@ -141,16 +153,16 @@ fn hook() -> ExitCode {
         };
     };
 
-    let mut reason = report.reason();
+    let mut reason = format_reasons("claude-cmd-guard", &report.reasons());
     if !loaded.warnings.is_empty() {
-        reason.push_str(&format!(" [config: {}]", loaded.warnings.join("; ")));
+        reason.push_str(&format!("\nconfig: {}", loaded.warnings.join("; ")));
     }
 
     let out = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": action.as_str(),
-            "permissionDecisionReason": format!("claude-cmd-guard: {reason}"),
+            "permissionDecisionReason": reason,
         }
     });
     println!("{out}");

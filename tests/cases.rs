@@ -764,6 +764,25 @@ fn ask_flag_reasons_never_carry_flag_values() {
 }
 
 #[test]
+fn reasons_name_only_the_findings_that_decided() {
+    let c = glab_cfg();
+    let r = scan(
+        "glab api projects/1 && glab api --method POST projects/1 && glab mr view 2 && glab ci run",
+        &c,
+    );
+    assert_eq!(r.action(), Some(Action::Ask));
+    assert_eq!(
+        r.reasons(),
+        vec![
+            "`glab api` invoked - no subcommand rule matched".to_string(),
+            "`glab ci run` invoked - asked by rule `ci run`".to_string(),
+        ]
+    );
+    let d = scan("glab ci run && glab repo delete a/b", &c);
+    assert_eq!(d.reasons(), vec!["`glab repo delete a/b` invoked - denied by rule `repo delete`".to_string()]);
+}
+
+#[test]
 fn shipped_subcommand_defaults_are_sane() {
     let c = Config::defaults();
     // read-only work stops prompting

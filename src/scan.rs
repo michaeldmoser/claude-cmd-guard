@@ -895,15 +895,20 @@ impl Report {
         Some(action)
     }
 
-    pub fn reason(&self) -> String {
+    pub fn reasons(&self) -> Vec<String> {
+        let decisive = self.findings.iter().map(Finding::action).max();
         let mut parts: Vec<String> = Vec::new();
-        for f in &self.findings {
+        for f in self.findings.iter().filter(|f| Some(f.action()) == decisive) {
             let d = f.describe();
             if !parts.contains(&d) {
                 parts.push(d);
             }
         }
-        parts.join("; ")
+        parts
+    }
+
+    pub fn reason(&self) -> String {
+        self.reasons().join("\n")
     }
 
     /// Why an allow-listed command was withheld from an outright allow.
