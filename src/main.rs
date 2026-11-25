@@ -1,4 +1,4 @@
-use claude_cmd_guard::{audit, config, scan};
+use claude_cmd_guard::{audit, config, llm, scan};
 use config::Action;
 use std::io::Read;
 use std::process::ExitCode;
@@ -103,7 +103,8 @@ fn check(command: &str) -> ExitCode {
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
-    let report = scan::scan_in(command, &loaded.config, cwd.as_deref());
+    let mut report = scan::scan_in(command, &loaded.config, cwd.as_deref());
+    llm::review(&mut report, &loaded.config, command);
     match (report.action(), report.withheld()) {
         (Some(action), _) => println!("{}", format_reasons(action.as_str(), &report.reasons())),
         (None, Some(why)) => println!("defer: {why}"),
@@ -111,6 +112,9 @@ fn check(command: &str) -> ExitCode {
             println!("{}", format_reasons("defer", &report.reasons()))
         }
         (None, None) => println!("defer: nothing guarded"),
+    }
+    if let Some(review) = &report.llm {
+        println!("{}", review.describe());
     }
     ExitCode::SUCCESS
 }
@@ -143,7 +147,8 @@ fn hook() -> ExitCode {
 
     let cwd = payload.get("cwd").and_then(|v| v.as_str());
     let loaded = config::load(cwd);
-    let report = scan::scan_in(command, &loaded.config, cwd);
+    let mut report = scan::scan_in(command, &loaded.config, cwd);
+    llm::review(&mut report, &loaded.config, command);
     audit::write(&loaded.config, &report, command, &payload);
 
     let Some(action) = report.action() else {

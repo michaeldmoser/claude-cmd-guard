@@ -171,6 +171,7 @@ pub fn write(cfg: &Config, report: &Report, command: &str, payload: &serde_json:
         "decision": report.action().map(Action::as_str).unwrap_or("defer"),
         "findings": report.findings.iter().map(finding_json).collect::<Vec<_>>(),
         "unvetted": report.unvetted,
+        "llm": report.llm.as_ref().map(|r| r.describe()),
         "command": redact(command, &cfg.log_redact_flags),
         "cwd": payload.get("cwd").and_then(|v| v.as_str()),
         "session": payload.get("session_id").and_then(|v| v.as_str()),

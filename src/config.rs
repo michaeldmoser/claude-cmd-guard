@@ -95,6 +95,46 @@ pub struct Shell {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_keep_alive")]
+    pub keep_alive: String,
+    #[serde(default = "default_num_ctx")]
+    pub num_ctx: u32,
+    #[serde(default = "default_max_chars")]
+    pub max_chars: usize,
+    #[serde(default)]
+    pub context: String,
+}
+
+fn default_model() -> String {
+    "qwen3:4b-instruct-2507-q4_K_M".to_string()
+}
+fn default_endpoint() -> String {
+    "http://127.0.0.1:11434".to_string()
+}
+fn default_timeout_ms() -> u64 {
+    8000
+}
+fn default_keep_alive() -> String {
+    "30m".to_string()
+}
+fn default_num_ctx() -> u32 {
+    4096
+}
+fn default_max_chars() -> usize {
+    4000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RawConfig {
     #[serde(default = "default_ask")]
     pub default_action: Action,
@@ -118,6 +158,8 @@ pub struct RawConfig {
     pub log_path: Option<String>,
     #[serde(default)]
     pub log_redact_flags: Vec<String>,
+    #[serde(default)]
+    pub llm: Option<LlmConfig>,
 }
 
 fn default_ask() -> Action {
@@ -143,6 +185,7 @@ pub struct Config {
     pub resolve_env: Vec<String>,
     pub log_path: Option<String>,
     pub log_redact_flags: Vec<String>,
+    pub llm: Option<LlmConfig>,
 }
 
 impl Config {
@@ -167,6 +210,7 @@ impl Config {
             resolve_env: raw.resolve_env,
             log_path: raw.log_path,
             log_redact_flags: raw.log_redact_flags,
+            llm: raw.llm,
         }
     }
 

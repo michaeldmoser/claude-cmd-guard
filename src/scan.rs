@@ -1177,6 +1177,7 @@ pub struct Report {
     /// list. Non-empty means an allow-listed subcommand must not be turned
     /// into an outright `allow`.
     pub unvetted: Vec<String>,
+    pub llm: Option<crate::llm::Review>,
 }
 
 impl Report {
@@ -1281,5 +1282,5 @@ pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
     unvetted.sort();
     unvetted.dedup();
 
-    Report { findings: scanner.findings, unvetted }
+    Report { findings: scanner.findings, unvetted, llm: None }
 }
