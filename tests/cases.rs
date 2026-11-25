@@ -1216,3 +1216,22 @@ fn dot_dot_and_symlinks_resolve_against_the_filesystem() {
     assert_eq!(decide(&format!("rm -rf {outside}/x")), Some(Action::Ask));
     assert_eq!(decide(&format!("rm -rf {root}/link")), None);
 }
+
+#[test]
+fn a_runtime_valued_assignment_does_not_hide_what_a_wrapper_runs() {
+    for cmd in [
+        r#"env -u CI SCOPE_GATE_USER="${1:-gated.user}" timeout 60 ruby gate.rb"#,
+        r#"env FOO=$(date +%s) BAR="$X" ls"#,
+        r#"sudo -E HOME="$H" make"#,
+    ] {
+        assert_eq!(scan(cmd, &cfg()).action(), None, "{cmd}");
+    }
+    for cmd in [
+        r#"env FOO="$X" aws s3 ls"#,
+        r#"env FOO=$(date) timeout 5 kubectl get pods"#,
+        r#"env "$CMD" s3 ls"#,
+        r#"env $CMD"#,
+    ] {
+        assert!(scan(cmd, &cfg()).action().is_some(), "{cmd}");
+    }
+}

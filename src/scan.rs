@@ -187,6 +187,7 @@ type Template = Vec<Part>;
 struct Word {
     shape: Option<Template>,
     dashed: bool,
+    assigns: bool,
 }
 
 impl Word {
@@ -807,6 +808,7 @@ fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<T
                     None => Word {
                         shape: template_of(cursor.node(), src, env, true),
                         dashed: cursor.node().utf8_text(src).is_ok_and(|t| t.starts_with('-')),
+                        assigns: cursor.node().utf8_text(src).is_ok_and(is_assignment),
                     },
                 });
                 templates.push(match token {
@@ -844,7 +846,7 @@ fn flag_matches(flag: &str, text: &str) -> bool {
 
 /// Walk a wrapper's operands, skipping flags, their values, `VAR=value`
 /// prefixes and any fixed leading operands, to find the command it runs.
-fn find_wrapped(rest: &[Token], w: &crate::config::Wrapper) -> Wrapped {
+fn find_wrapped(rest: &[Token], w: &crate::config::Wrapper, words: &[Word]) -> Wrapped {
     if !w.inhibit_flags.is_empty() {
         for t in rest {
             let Some(text) = t.as_deref() else { continue };
@@ -861,6 +863,10 @@ fn find_wrapped(rest: &[Token], w: &crate::config::Wrapper) -> Wrapped {
     let mut after_ddash = false;
     while i < rest.len() {
         let Some(text) = rest[i].as_deref() else {
+            if words.get(i).is_some_and(|w| w.assigns) {
+                i += 1;
+                continue;
+            }
             return Wrapped::Dynamic;
         };
         if !after_ddash && text == "--" {
@@ -1174,7 +1180,7 @@ impl<'a> Scanner<'a> {
             }
 
             if let Some(w) = self.cfg.wrappers.get(&name) {
-                match find_wrapped(rest, w) {
+                match find_wrapped(rest, w, temps.get(1..).unwrap_or_default()) {
                     Wrapped::At(i) => {
                         tokens = &rest[i..];
                         templates = &templates[i + 1..];
