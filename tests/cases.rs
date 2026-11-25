@@ -204,7 +204,7 @@ fn variables_assigned_in_the_same_script_resolve() {
 
     // An unresolvable value clears the old binding rather than leaving a stale
     // one to stand in for it.
-    assert_trips(r#"D=/srv/safe; D=$(mktemp -d); $D/x"#);
+    assert_trips(r#"D=/srv/safe; D=$(cat dir.txt); $D/x"#);
 }
 
 /// `$PWD` and the exported environment are things the hook is told outright,
@@ -1027,7 +1027,6 @@ fn recursive_deletes_outside_temp_dirs_ask() {
         "cd /etc; true || cd /Users/dev/repo; rm -rf ssl",
         "cd /etc; for d in a; do cd /Users/dev/repo; done; rm -rf ssl",
         "cd ../other-worktree && rm -rf x",
-        r#"V=$(mktemp -d); cd "$V" && cd .. && rm -rf x"#,
         "rm -rf /tmp",
         "rm -rf /tmp/../Users/dev",
         "rm -rf /tmpfoo/x",
@@ -1036,8 +1035,10 @@ fn recursive_deletes_outside_temp_dirs_ask() {
         r#"rm -rf "$UNKNOWN""#,
         r#"V=$(mktemp -d); V=/Users/dev; rm -rf "$V""#,
         r#"V=$(mktemp -d); rm -rf "$V/../..""#,
-        r#"V=$(mktemp -d); rm -rf "$V-old""#,
-        r#"T=$(mktemp); $T"#,
+        r#"V=$(mktemp -d /Users/dev/elsewhere/x-XXXX); rm -rf "$V-old""#,
+        r#"V=$(mktemp -d "$UNKNOWN/x-XXXX"); rm -rf "$V""#,
+        r#"V=$(mktemp -d -p "$UNKNOWN"); rm -rf "$V""#,
+        r#"V=$(mktemp -d x-XXXX); rm -rf "$V""#,
         "find . -name x | xargs rm -rf",
         "sudo rm -R /var/lib/app",
     ] {
@@ -1151,4 +1152,67 @@ fn a_project_config_can_add_ask_operands() {
     let mut c = Config::parse("[[guarded]]\nname = \"git\"\naction = \"defer\"\n").unwrap();
     c.merge_project_for_test(git_cfg());
     assert_eq!(scan("git push origin production", &c).action(), Some(Action::Ask));
+}
+
+#[test]
+fn a_mktemp_variable_resolves_inside_a_double_quoted_trap() {
+    for cmd in [
+        r#"V=$(mktemp -d); trap "rm -rf $V" EXIT; ls"#,
+        r#"V=$(mktemp -d "${TMPDIR:-/tmp}/auto-review-XXXXXX"); trap "rm -rf $V" EXIT"#,
+        r#"timeout 9 bash -c 'V=$(mktemp -d); trap "rm -rf $V" EXIT; ls'"#,
+        r#"V=$(mktemp -d); cd "$V" && rm -rf work"#,
+        r#"V=$(mktemp -d -t review); trap "rm -rf $V" EXIT"#,
+        r#"V=$(mktemp -d /tmp/review-XXXX); rm -rf "$V" "$V-old""#,
+        r#"V=$(mktemp -d "$TMPDIR/x-XXXX"); rm -rf "$V""#,
+    ] {
+        assert_eq!(rm_decision(cmd), None, "{cmd}");
+    }
+    for cmd in [
+        r#"V=$(mktemp -d); trap "rm -rf $V/../.." EXIT"#,
+        r#"V=$(mktemp -d); V=/Users/dev; trap "rm -rf $V" EXIT"#,
+    ] {
+        assert_eq!(rm_decision(cmd), Some(Action::Ask), "{cmd}");
+    }
+}
+
+struct Sandbox(std::path::PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sandbox(tag: &str) -> (Sandbox, String, String) {
+    let base = std::env::temp_dir().join(format!("cmd-guard-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("r")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("r").join("up")).unwrap();
+    let root = std::fs::canonicalize(root).unwrap().display().to_string();
+    let outside = std::fs::canonicalize(outside).unwrap().display().to_string();
+    (Sandbox(base), root, outside)
+}
+
+#[test]
+fn dot_dot_and_symlinks_resolve_against_the_filesystem() {
+    let (_guard, root, outside) = sandbox("dotdot");
+    let c = Config::parse(&format!(
+        "[[guarded]]\nname = \"rm\"\npath_flags = [\"-r\"]\nsafe_paths = [\"{root}\"]\n"
+    ))
+    .unwrap();
+    let cwd = format!("{root}/r");
+    let decide = |cmd: &str| scan_in(cmd, &c, Some(&cwd)).action();
+
+    assert_eq!(decide("rm -rf ../clone"), None);
+    assert_eq!(decide(&format!("rm -rf {root}/r/../clone")), None);
+    assert_eq!(decide("rm -rf ../../outside"), Some(Action::Ask));
+    assert_eq!(decide("rm -rf up/../x"), Some(Action::Ask));
+    assert_eq!(decide(&format!("rm -rf {root}/link/sub")), Some(Action::Ask));
+    assert_eq!(decide("rm -rf ../missing/../../x"), Some(Action::Ask));
+    assert_eq!(decide(&format!("rm -rf {outside}/x")), Some(Action::Ask));
+    assert_eq!(decide(&format!("rm -rf {root}/link")), None);
 }

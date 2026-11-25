@@ -1,5 +1,5 @@
 use crate::config::{Action, Config};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 /// Bounds re-entry through nested `bash -c "bash -c \"…\""` payloads.
@@ -185,7 +185,6 @@ type Template = Vec<Part>;
 
 #[derive(Debug, Clone, Default)]
 struct Word {
-    temp: bool,
     shape: Option<Template>,
     dashed: bool,
 }
@@ -441,56 +440,90 @@ fn expansion_name<'s>(node: Node, src: &'s [u8]) -> Option<&'s str> {
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
 }
 
-fn makes_temp_dir(node: Node, src: &[u8], env: &Env) -> bool {
+fn mktemp_call(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
     let sub = match node.kind() {
         "command_substitution" => node,
         "string" => match node.named_children(&mut cursor).collect::<Vec<_>>().as_slice() {
             [only] if only.kind() == "command_substitution" => *only,
-            _ => return false,
+            _ => return None,
         },
-        _ => return false,
+        _ => return None,
     };
     let mut cursor = sub.walk();
     match sub.named_children(&mut cursor).collect::<Vec<_>>().as_slice() {
-        [cmd] if cmd.kind() == "command" => command_tokens(*cmd, src, env)
-            .first()
-            .and_then(|t| t.as_deref())
-            .is_some_and(|n| basename(n) == "mktemp"),
-        _ => false,
+        [cmd] if cmd.kind() == "command" => Some(*cmd),
+        _ => None,
     }
 }
 
-fn temp_rooted(node: Node, src: &[u8], env: &Env, temps: &HashSet<String>) -> bool {
+fn starts_with_tmpdir(node: Node, src: &[u8]) -> bool {
     let mut cursor = node.walk();
-    let parts: Vec<Node> = match node.kind() {
-        "simple_expansion" | "expansion" => vec![node],
-        "string" | "concatenation" => node.named_children(&mut cursor).collect(),
-        _ => return false,
+    let first = match node.kind() {
+        "string" | "concatenation" => node.named_children(&mut cursor).next(),
+        _ => Some(node),
     };
-    let Some((first, tail)) = parts.split_first() else {
-        return false;
-    };
-    let rooted = match first.kind() {
-        "simple_expansion" | "expansion" => expansion_name(*first, src).is_some_and(|n| temps.contains(n)),
-        "string" => temp_rooted(*first, src, env, temps),
-        _ => false,
-    };
-    if !rooted {
-        return false;
+    first.filter(|f| matches!(f.kind(), "expansion" | "simple_expansion")).is_some_and(|f| {
+        f.utf8_text(src).is_ok_and(|t| {
+            let name = t.trim_start_matches('$').trim_start_matches('{');
+            name.starts_with("TMPDIR") && !name["TMPDIR".len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
+fn mktemp_dir(node: Node, src: &[u8], env: &Env) -> Option<Option<String>> {
+    let cmd = mktemp_call(node)?;
+    let mut cursor = cmd.walk();
+    let words: Vec<Node> = cmd
+        .children(&mut cursor)
+        .filter(|n| {
+            matches!(
+                n.kind(),
+                "command_name" | "word" | "string" | "raw_string" | "concatenation" | "simple_expansion" | "expansion" | "number"
+            )
+        })
+        .collect();
+    let (head, args) = words.split_first()?;
+    if literal_of(*head, src, env).is_none_or(|n| basename(&n) != "mktemp") {
+        return None;
     }
-    let mut suffix = String::new();
-    for part in tail {
-        let piece = match part.kind() {
-            "string_content" => part.utf8_text(src).ok().map(unescape_word),
-            _ => literal_of(*part, src, env),
-        };
-        let Some(piece) = piece else {
-            return false;
-        };
-        suffix.push_str(&piece);
+    let tmpdir = env
+        .get("TMPDIR")
+        .map(|t| t.trim_end_matches('/').to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    let mut dir_flag: Option<Option<String>> = None;
+    let mut in_tmpdir = false;
+    let mut template = None;
+    let mut i = 0;
+    while i < args.len() {
+        let text = literal_of(args[i], src, env);
+        match text.as_deref() {
+            Some("-p") | Some("--tmpdir") => {
+                dir_flag = Some(args.get(i + 1).and_then(|n| literal_of(*n, src, env)));
+                i += 1;
+            }
+            Some(t) if t.starts_with("--tmpdir=") => dir_flag = Some(Some(t["--tmpdir=".len()..].to_string())),
+            Some("-t") => in_tmpdir = true,
+            Some(t) if t.starts_with('-') && t.len() > 1 => {}
+            _ if template.is_none() => template = Some(args[i]),
+            _ => {}
+        }
+        i += 1;
     }
-    (suffix.is_empty() || suffix.starts_with('/')) && !suffix.contains("..")
+    let dir = match (dir_flag, template) {
+        (Some(d), _) => d,
+        (None, None) => Some(tmpdir),
+        (None, Some(_)) if in_tmpdir => Some(tmpdir),
+        (None, Some(t)) => match literal_of(t, src, env) {
+            Some(path) if path.starts_with('/') => {
+                std::path::Path::new(&path).parent().map(|p| p.display().to_string())
+            }
+            Some(_) => None,
+            None => starts_with_tmpdir(t, src).then_some(tmpdir),
+        },
+    };
+    Some(dir.map(|d| d.trim_end_matches('/').to_string()))
 }
 
 fn expand_root(root: &str, env: &Env) -> Option<String> {
@@ -513,7 +546,6 @@ fn expand_root(root: &str, env: &Env) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cwd {
     Known(String),
-    Temp,
     Unknown,
 }
 
@@ -538,16 +570,14 @@ fn logical_dir(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-fn change_dir(from: &Cwd, target: Option<&str>, temp: bool) -> Cwd {
+fn change_dir(from: &Cwd, target: Option<&str>) -> Cwd {
     match target {
-        None if temp => Cwd::Temp,
         None => Cwd::Unknown,
         Some(t) if t == "-" || t.starts_with('~') => Cwd::Unknown,
         Some(t) if t.starts_with('/') => Cwd::Known(logical_dir(t)),
         Some(t) => match from {
             Cwd::Known(base) => Cwd::Known(logical_dir(&format!("{base}/{t}"))),
-            Cwd::Temp if !t.contains("..") => Cwd::Temp,
-            _ => Cwd::Unknown,
+            Cwd::Unknown => Cwd::Unknown,
         },
     }
 }
@@ -614,16 +644,27 @@ fn under_root(path: &str, roots: &[String]) -> bool {
     })
 }
 
+fn physical(path: &str) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let name = path.file_name()?;
+    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(parent.join(name).display().to_string())
+}
+
+fn safe_path(path: &str, roots: &[String], local: bool) -> bool {
+    let resolved = if local { physical(path) } else { None };
+    under_root(resolved.as_deref().unwrap_or(path), roots)
+}
+
 fn safe_target(p: &str, roots: &[String], cwds: &[Cwd], remote: bool) -> bool {
     if p.starts_with('/') {
-        return under_root(p, roots);
+        return safe_path(p, roots, !remote);
     }
-    if remote || p.starts_with('~') || p.contains("..") {
+    if remote || p.starts_with('~') {
         return false;
     }
     cwds.iter().all(|c| match c {
-        Cwd::Known(base) => under_root(&format!("{base}/{p}"), roots),
-        Cwd::Temp => true,
+        Cwd::Known(base) => safe_path(&format!("{base}/{p}"), roots, true),
         Cwd::Unknown => false,
     })
 }
@@ -631,7 +672,6 @@ fn safe_target(p: &str, roots: &[String], cwds: &[Cwd], remote: bool) -> bool {
 fn unsafe_target(
     g: &crate::config::Guarded,
     rest: &[Token],
-    temps: &[Word],
     chain: &[String],
     env: &Env,
     cwds: &[Cwd],
@@ -639,8 +679,7 @@ fn unsafe_target(
     let mut applies = g.path_flags.is_empty();
     let mut targets = Vec::new();
     let mut after_ddash = false;
-    for (i, t) in rest.iter().enumerate() {
-        let temp = temps.get(i).is_some_and(|w| w.temp);
+    for t in rest {
         match t.as_deref() {
             Some("--") if !after_ddash => after_ddash = true,
             Some(text) if !after_ddash && text.starts_with('-') && text.len() > 1 => {
@@ -648,7 +687,7 @@ fn unsafe_target(
                     applies = true;
                 }
             }
-            other => targets.push((other, temp)),
+            other => targets.push(other),
         }
     }
     if !applies {
@@ -657,17 +696,19 @@ fn unsafe_target(
     if chain.iter().any(|c| c == "xargs") {
         return Some("<targets read from stdin>".to_string());
     }
-    let roots: Vec<String> = g
-        .safe_paths
-        .iter()
-        .filter_map(|r| expand_root(r, env))
-        .map(|r| normalize(&r))
-        .collect();
+    let mut roots: Vec<String> = Vec::new();
+    for root in g.safe_paths.iter().filter_map(|r| expand_root(r, env)) {
+        let real = std::fs::canonicalize(&root).ok().map(|p| p.display().to_string());
+        for r in std::iter::once(normalize(&root)).chain(real) {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+    }
     let remote = chain.iter().any(|c| c == "ssh");
-    targets.into_iter().find_map(|(text, temp)| match text {
+    targets.into_iter().find_map(|text| match text {
         Some(p) if safe_target(p, &roots, cwds, remote) => None,
         Some(p) => Some(p.to_string()),
-        None if temp => None,
         None => Some("…".to_string()),
     })
 }
@@ -749,15 +790,10 @@ fn is_assignment(s: &str) -> bool {
 
 /// Collect a command node's own name plus its argument tokens, in order.
 fn command_tokens(node: Node, src: &[u8], env: &Env) -> Vec<Token> {
-    command_words(node, src, env, &HashSet::new()).0
+    command_words(node, src, env).0
 }
 
-fn command_words(
-    node: Node,
-    src: &[u8],
-    env: &Env,
-    temp_vars: &HashSet<String>,
-) -> (Vec<Token>, Vec<Option<Template>>, Vec<Word>) {
+fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<Template>>, Vec<Word>) {
     let mut tokens = Vec::new();
     let mut templates = Vec::new();
     let mut temps = Vec::new();
@@ -769,7 +805,6 @@ fn command_words(
                 temps.push(match token {
                     Some(_) => Word::default(),
                     None => Word {
-                        temp: temp_rooted(cursor.node(), src, env, temp_vars),
                         shape: template_of(cursor.node(), src, env, true),
                         dashed: cursor.node().utf8_text(src).is_ok_and(|t| t.starts_with('-')),
                     },
@@ -895,7 +930,6 @@ struct Scanner<'a> {
     /// the whole Bash call, so these have to be accounted for before one is
     /// emitted.
     plain_commands: Vec<String>,
-    temp_vars: HashSet<String>,
     cwds: Vec<Cwd>,
 }
 
@@ -991,7 +1025,6 @@ impl<'a> Scanner<'a> {
     /// An unresolvable value must clear any earlier binding rather than leave
     /// a stale one to be substituted for it.
     fn bind(&mut self, name: &str, value: Token) {
-        self.temp_vars.remove(name);
         match value {
             Some(v) => self.env.insert(name.to_string(), v),
             None => self.env.remove(name),
@@ -1014,16 +1047,15 @@ impl<'a> Scanner<'a> {
         let Ok(name) = name.utf8_text(src) else {
             return;
         };
-        let temp = makes_temp_dir(value, src, &self.env);
-        let value = literal_of(value, src, &self.env);
+        let value = match mktemp_dir(value, src, &self.env) {
+            Some(dir) => dir.map(|d| format!("{d}/mktemp-{name}")),
+            None => literal_of(value, src, &self.env),
+        };
         self.bind(name, value);
-        if temp {
-            self.temp_vars.insert(name.to_string());
-        }
     }
 
     fn handle_command(&mut self, node: Node, src: &[u8], depth: usize) {
-        let (tokens, templates, temps) = command_words(node, src, &self.env, &self.temp_vars);
+        let (tokens, templates, temps) = command_words(node, src, &self.env);
         if let Some(Some(head)) = tokens.first() {
             match basename(head) {
                 "cd" | "pushd" => {
@@ -1032,11 +1064,8 @@ impl<'a> Scanner<'a> {
                         .enumerate()
                         .skip(1)
                         .find(|(_, t)| !t.as_deref().is_some_and(|t| t.starts_with('-') && t != "-"));
-                    let (target, temp) = match arg {
-                        Some((i, t)) => (t.as_deref(), temps.get(i).is_some_and(|w| w.temp)),
-                        None => (Some("~"), false),
-                    };
-                    let next: Vec<Cwd> = self.cwds.iter().map(|c| change_dir(c, target, temp)).collect();
+                    let target = arg.map_or(Some("~"), |(_, t)| t.as_deref());
+                    let next: Vec<Cwd> = self.cwds.iter().map(|c| change_dir(c, target)).collect();
                     if depth == 0 && always_runs(node, src) {
                         self.cwds.clear();
                     }
@@ -1090,7 +1119,7 @@ impl<'a> Scanner<'a> {
             if let Some(g) = self.cfg.guarded.get(&name)
                 && !g.safe_paths.is_empty()
             {
-                match unsafe_target(g, rest, temps.get(1..).unwrap_or_default(), &chain, &self.env, &self.cwds) {
+                match unsafe_target(g, rest, &chain, &self.env, &self.cwds) {
                     Some(target) => self.findings.push(Finding::Guarded {
                         name,
                         action: g.action.unwrap_or(Action::Ask),
@@ -1330,7 +1359,6 @@ pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
         cwds: vec![start],
         env,
         plain_commands: Vec::new(),
-        temp_vars: HashSet::new(),
     };
     scanner.scan_source(command, 0);
 
