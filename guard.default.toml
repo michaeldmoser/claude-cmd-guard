@@ -270,3 +270,7 @@ command_flags = ["-c"]
 [[shells]]
 name = "eval"
 command_flags = []
+
+[[shells]]
+name = "trap"
+command_flags = []

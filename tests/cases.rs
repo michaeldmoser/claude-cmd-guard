@@ -944,3 +944,13 @@ fn ordinary_commands_stay_silent() {
     }
     assert_eq!(decision("git status"), None);
 }
+
+#[test]
+fn a_trap_payload_is_scanned_like_eval() {
+    let c = Config::defaults();
+    assert!(scan("trap 'aws s3 rm s3://b --recursive' EXIT; ls", &c).action().is_some());
+    assert!(scan("trap 'kubectl -n api delete deploy web' INT TERM", &c).action().is_some());
+    assert!(scan("trap - EXIT; ls", &c).action().is_none());
+    assert!(scan("trap -p", &c).action().is_none());
+    assert_eq!(scan(r#"trap "$CLEANUP" EXIT"#, &c).action(), Some(Action::Ask));
+}
