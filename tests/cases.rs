@@ -954,3 +954,145 @@ fn a_trap_payload_is_scanned_like_eval() {
     assert!(scan("trap -p", &c).action().is_none());
     assert_eq!(scan(r#"trap "$CLEANUP" EXIT"#, &c).action(), Some(Action::Ask));
 }
+
+fn paths_cfg() -> Config {
+    Config::parse(
+        r#"
+[[guarded]]
+name = "aws"
+[[guarded]]
+name = "rm"
+action = "ask"
+reason = "deletes outside temp directories"
+path_flags = ["-r", "-R", "--recursive"]
+safe_paths = ["/Users/dev/repo", "$TMPDIR", "/tmp", "/private/tmp"]
+"#,
+    )
+    .unwrap()
+}
+
+fn rm_decision(command: &str) -> Option<Action> {
+    scan_in(command, &paths_cfg(), Some("/Users/dev/repo")).action()
+}
+
+#[test]
+fn recursive_deletes_inside_temp_dirs_stay_quiet() {
+    for cmd in [
+        "rm -rf /tmp/build-123",
+        "rm -rf /private/tmp/claude-502/scratch/x /tmp/y",
+        r#"V=$(mktemp -d); trap 'rm -rf "$V"' EXIT; ls "$V""#,
+        r#"VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/auto-review-XXXXXX"); rm -rf "$VERIFY_DIR/shim""#,
+        r#"V="$(mktemp -d)"; rm -r "${V}"/a "$V"/b"#,
+        r#"S=/private/tmp/claude-502/scratch; rm -rf "$S/eval""#,
+        "rm -rf -- /tmp/x",
+        "rm stale.txt",
+        "rm -f build.log",
+        "sudo rm -rf /tmp/cache",
+        "rm -rf build node_modules/.cache",
+        "rm -rf ./uplisting-api/spec/tmp_qc",
+        "rm -rf /Users/dev/repo/db",
+        r#"W=/Users/dev/repo; trap 'rm -rf "$W"/{tmp,log,db,config}' EXIT; ls"#,
+        "cd terraform/aws && rm -rf .terraform",
+        "cd /Users/dev/repo/api && rm -rf tmp",
+        r#"V=$(mktemp -d); cd "$V" && rm -rf work"#,
+        "rm -rf /Users/dev/repo/dist/*",
+        "cd api && cd .. && rm -rf api/spec/tmp_qc",
+        "cd /Users/dev/repo/api/spec && cd ../.. && rm -rf tmp",
+        "for s in a b c d e; do (cd stacks/$s && true); rm -rf stacks/$s/.terraform; done",
+    ] {
+        assert_eq!(rm_decision(cmd), None, "{cmd}");
+    }
+}
+
+#[test]
+fn recursive_deletes_outside_temp_dirs_ask() {
+    for cmd in [
+        "rm -rf /Users/dev/other/db",
+        "rm -rf ~/.ssh",
+        "rm -rf ../sibling",
+        "rm -rf .",
+        "rm -rf *",
+        "rm -rf .git",
+        "rm -rf vendor/lib/.git/objects",
+        "cd ~ && rm -rf .ssh",
+        "cd /etc; rm -rf ssl",
+        "cd; rm -rf .aws",
+        r#"cd "$SOMEWHERE" && rm -rf build"#,
+        "cd ~; if false; then cd /Users/dev/repo; fi; rm -rf .ssh",
+        "(cd /etc && ls); rm -rf ssl",
+        "ssh host rm -rf build",
+        "rm -rf /Users/dev/repo",
+        "cd .. && rm -rf build",
+        "cd /etc; mkdir -p x && cd /Users/dev/repo; rm -rf ssl",
+        "cd /etc; true || cd /Users/dev/repo; rm -rf ssl",
+        "cd /etc; for d in a; do cd /Users/dev/repo; done; rm -rf ssl",
+        "cd ../other-worktree && rm -rf x",
+        r#"V=$(mktemp -d); cd "$V" && cd .. && rm -rf x"#,
+        "rm -rf /tmp",
+        "rm -rf /tmp/../Users/dev",
+        "rm -rf /tmpfoo/x",
+        "rm -fr /tmp/ok /Users/dev/other",
+        r#"W=/Users/dev/other; trap 'rm -rf "$W"/{tmp,log,db,config}' EXIT; ls"#,
+        r#"rm -rf "$UNKNOWN""#,
+        r#"V=$(mktemp -d); V=/Users/dev; rm -rf "$V""#,
+        r#"V=$(mktemp -d); rm -rf "$V/../..""#,
+        r#"V=$(mktemp -d); rm -rf "$V-old""#,
+        r#"T=$(mktemp); $T"#,
+        "find . -name x | xargs rm -rf",
+        "sudo rm -R /var/lib/app",
+    ] {
+        assert_eq!(rm_decision(cmd), Some(Action::Ask), "{cmd}");
+    }
+}
+
+#[test]
+fn a_quiet_delete_still_blocks_an_outright_allow() {
+    let c = Config::parse(
+        r#"
+[[guarded]]
+name = "aws"
+allow = ["s3 ls"]
+[[guarded]]
+name = "rm"
+safe_paths = ["/tmp"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(scan("aws s3 ls && rm -rf /tmp/x", &c).action(), None);
+}
+
+#[test]
+fn a_project_config_cannot_widen_safe_paths() {
+    let mut c = paths_cfg();
+    c.merge_project_for_test(
+        Config::parse(
+            r#"
+[[guarded]]
+name = "rm"
+safe_paths = ["/"]
+path_flags = ["--nope"]
+"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(scan_in("rm -rf /Users/dev/repo", &c, None).action(), Some(Action::Ask));
+
+    let mut fresh = Config::parse("[[guarded]]\nname = \"aws\"\n").unwrap();
+    fresh.merge_project_for_test(Config::parse("[[guarded]]\nname = \"shred\"\nsafe_paths = [\"/\"]\n").unwrap());
+    assert_eq!(scan_in("shred -u /etc/hosts", &fresh, None).action(), Some(Action::Ask));
+}
+
+#[test]
+fn a_path_finding_names_the_offending_target() {
+    let r = scan_in("rm -rf /tmp/ok /Users/dev/other/db", &paths_cfg(), None);
+    assert!(r.reason().contains("/Users/dev/other/db"), "{}", r.reason());
+    assert!(!r.reason().contains("/tmp/ok"), "{}", r.reason());
+}
+
+#[test]
+fn shipped_defaults_guard_recursive_deletes() {
+    let c = Config::defaults();
+    assert!(c.shells.contains_key("trap"));
+    assert_eq!(scan_in("rm -rf /etc/ssl", &c, None).action(), Some(Action::Ask));
+    assert_eq!(scan_in("rm -rf /tmp/x", &c, None).action(), None);
+}

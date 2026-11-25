@@ -56,6 +56,10 @@ pub struct Guarded {
     pub help_flags: Vec<String>,
     #[serde(default)]
     pub templated: Vec<String>,
+    #[serde(default)]
+    pub safe_paths: Vec<String>,
+    #[serde(default)]
+    pub path_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -217,6 +221,8 @@ impl Config {
                     allow: Vec::new(),
                     help_flags: Vec::new(),
                     templated: Vec::new(),
+                    safe_paths: Vec::new(),
+                    path_flags: Vec::new(),
                     ..g
                 });
         }

@@ -1,5 +1,5 @@
 use crate::config::{Action, Config};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// Bounds re-entry through nested `bash -c "bash -c \"…\""` payloads.
@@ -370,15 +370,247 @@ fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Opt
 /// Resolves `$NAME` and `${NAME}` only. Anything with a modifier, such as
 /// `${NAME:-default}`, stays unknown.
 fn resolve_expansion(node: Node, src: &[u8], env: &Env) -> Token {
+    env.get(expansion_name(node, src)?).cloned()
+}
+
+fn expansion_name<'s>(node: Node, src: &'s [u8]) -> Option<&'s str> {
     let text = node.utf8_text(src).ok()?;
     let name = text
         .strip_prefix("${")
         .and_then(|s| s.strip_suffix('}'))
         .or_else(|| text.strip_prefix('$'))?;
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
+}
+
+fn makes_temp_dir(node: Node, src: &[u8], env: &Env) -> bool {
+    let mut cursor = node.walk();
+    let sub = match node.kind() {
+        "command_substitution" => node,
+        "string" => match node.named_children(&mut cursor).collect::<Vec<_>>().as_slice() {
+            [only] if only.kind() == "command_substitution" => *only,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let mut cursor = sub.walk();
+    match sub.named_children(&mut cursor).collect::<Vec<_>>().as_slice() {
+        [cmd] if cmd.kind() == "command" => command_tokens(*cmd, src, env)
+            .first()
+            .and_then(|t| t.as_deref())
+            .is_some_and(|n| basename(n) == "mktemp"),
+        _ => false,
+    }
+}
+
+fn temp_rooted(node: Node, src: &[u8], env: &Env, temps: &HashSet<String>) -> bool {
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = match node.kind() {
+        "simple_expansion" | "expansion" => vec![node],
+        "string" | "concatenation" => node.named_children(&mut cursor).collect(),
+        _ => return false,
+    };
+    let Some((first, tail)) = parts.split_first() else {
+        return false;
+    };
+    let rooted = match first.kind() {
+        "simple_expansion" | "expansion" => expansion_name(*first, src).is_some_and(|n| temps.contains(n)),
+        "string" => temp_rooted(*first, src, env, temps),
+        _ => false,
+    };
+    if !rooted {
+        return false;
+    }
+    let mut suffix = String::new();
+    for part in tail {
+        let piece = match part.kind() {
+            "string_content" => part.utf8_text(src).ok().map(unescape_word),
+            _ => literal_of(*part, src, env),
+        };
+        let Some(piece) = piece else {
+            return false;
+        };
+        suffix.push_str(&piece);
+    }
+    (suffix.is_empty() || suffix.starts_with('/')) && !suffix.contains("..")
+}
+
+fn expand_root(root: &str, env: &Env) -> Option<String> {
+    let expanded = match root.strip_prefix('$') {
+        Some(var) => {
+            let (name, tail) = var.split_once('/').unwrap_or((var, ""));
+            let base = env.get(name)?;
+            if tail.is_empty() {
+                base.clone()
+            } else {
+                format!("{}/{tail}", base.trim_end_matches('/'))
+            }
+        }
+        None => root.to_string(),
+    };
+    let trimmed = expanded.trim_end_matches('/');
+    trimmed.starts_with('/').then(|| trimmed.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cwd {
+    Known(String),
+    Temp,
+    Unknown,
+}
+
+const MAX_CWDS: usize = 64;
+
+fn normalize(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    format!("/{}", segments.join("/"))
+}
+
+fn logical_dir(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+fn change_dir(from: &Cwd, target: Option<&str>, temp: bool) -> Cwd {
+    match target {
+        None if temp => Cwd::Temp,
+        None => Cwd::Unknown,
+        Some(t) if t == "-" || t.starts_with('~') => Cwd::Unknown,
+        Some(t) if t.starts_with('/') => Cwd::Known(logical_dir(t)),
+        Some(t) => match from {
+            Cwd::Known(base) => Cwd::Known(logical_dir(&format!("{base}/{t}"))),
+            Cwd::Temp if !t.contains("..") => Cwd::Temp,
+            _ => Cwd::Unknown,
+        },
+    }
+}
+
+fn is_dir_change(node: Node, src: &[u8]) -> bool {
+    node.child_by_field_name("name")
+        .and_then(|n| n.utf8_text(src).ok())
+        .is_some_and(|n| matches!(basename(n), "cd" | "pushd"))
+}
+
+fn only_dir_changes(node: Node, src: &[u8]) -> bool {
+    match node.kind() {
+        "command" => is_dir_change(node, src),
+        "list" | "redirected_statement" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|c| c.kind() != "file_redirect")
+                .all(|c| only_dir_changes(c, src))
+        }
+        _ => false,
+    }
+}
+
+fn always_runs(node: Node, src: &[u8]) -> bool {
+    let mut child = node;
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "program" => return true,
+            "redirected_statement" | "compound_statement" => {}
+            "list" => {
+                let first = parent.named_child(0);
+                if first.is_some_and(|f| f.id() != child.id()) {
+                    let chained = parent
+                        .child_by_field_name("operator")
+                        .or_else(|| {
+                            let mut cursor = parent.walk();
+                            parent.children(&mut cursor).find(|c| matches!(c.kind(), "&&" | "||"))
+                        })
+                        .is_some_and(|op| op.kind() == "&&");
+                    if !chained || !first.is_some_and(|f| only_dir_changes(f, src)) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        child = parent;
+    }
+    false
+}
+
+fn under_root(path: &str, roots: &[String]) -> bool {
+    if path.contains("..") {
+        return false;
+    }
+    let path = normalize(path);
+    roots.iter().any(|r| {
+        let Some(rest) = path.strip_prefix(r.as_str()).and_then(|rest| rest.strip_prefix('/')) else {
+            return false;
+        };
+        let mut segments = rest.split('/');
+        segments.next().is_some_and(|first| !first.is_empty() && !first.contains(['*', '?', '[']))
+            && !rest.split('/').any(|s| s == ".git")
+    })
+}
+
+fn safe_target(p: &str, roots: &[String], cwds: &[Cwd], remote: bool) -> bool {
+    if p.starts_with('/') {
+        return under_root(p, roots);
+    }
+    if remote || p.starts_with('~') || p.contains("..") {
+        return false;
+    }
+    cwds.iter().all(|c| match c {
+        Cwd::Known(base) => under_root(&format!("{base}/{p}"), roots),
+        Cwd::Temp => true,
+        Cwd::Unknown => false,
+    })
+}
+
+fn unsafe_target(
+    g: &crate::config::Guarded,
+    rest: &[Token],
+    temps: &[bool],
+    chain: &[String],
+    env: &Env,
+    cwds: &[Cwd],
+) -> Option<String> {
+    let mut applies = g.path_flags.is_empty();
+    let mut targets = Vec::new();
+    let mut after_ddash = false;
+    for (i, t) in rest.iter().enumerate() {
+        let temp = temps.get(i).copied().unwrap_or(false);
+        match t.as_deref() {
+            Some("--") if !after_ddash => after_ddash = true,
+            Some(text) if !after_ddash && text.starts_with('-') && text.len() > 1 => {
+                if g.path_flags.iter().any(|f| flag_matches(f, text)) {
+                    applies = true;
+                }
+            }
+            other => targets.push((other, temp)),
+        }
+    }
+    if !applies {
         return None;
     }
-    env.get(name).cloned()
+    if chain.iter().any(|c| c == "xargs") {
+        return Some("<targets read from stdin>".to_string());
+    }
+    let roots: Vec<String> = g
+        .safe_paths
+        .iter()
+        .filter_map(|r| expand_root(r, env))
+        .map(|r| normalize(&r))
+        .collect();
+    let remote = chain.iter().any(|c| c == "ssh");
+    targets.into_iter().find_map(|(text, temp)| match text {
+        Some(p) if safe_target(p, &roots, cwds, remote) => None,
+        Some(p) => Some(p.to_string()),
+        None if temp => None,
+        None => Some("…".to_string()),
+    })
 }
 
 fn unescape_word(s: &str) -> String {
@@ -458,17 +690,24 @@ fn is_assignment(s: &str) -> bool {
 
 /// Collect a command node's own name plus its argument tokens, in order.
 fn command_tokens(node: Node, src: &[u8], env: &Env) -> Vec<Token> {
-    command_words(node, src, env).0
+    command_words(node, src, env, &HashSet::new()).0
 }
 
-fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<Template>>) {
+fn command_words(
+    node: Node,
+    src: &[u8],
+    env: &Env,
+    temp_vars: &HashSet<String>,
+) -> (Vec<Token>, Vec<Option<Template>>, Vec<bool>) {
     let mut tokens = Vec::new();
     let mut templates = Vec::new();
+    let mut temps = Vec::new();
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
             if matches!(cursor.field_name(), Some("name") | Some("argument")) {
                 let token = literal_of(cursor.node(), src, env);
+                temps.push(token.is_none() && temp_rooted(cursor.node(), src, env, temp_vars));
                 templates.push(match token {
                     Some(_) => None,
                     None => operand_template(cursor.node(), src, env),
@@ -480,7 +719,7 @@ fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<T
             }
         }
     }
-    (tokens, templates)
+    (tokens, templates, temps)
 }
 
 enum Wrapped {
@@ -590,6 +829,8 @@ struct Scanner<'a> {
     /// the whole Bash call, so these have to be accounted for before one is
     /// emitted.
     plain_commands: Vec<String>,
+    temp_vars: HashSet<String>,
+    cwds: Vec<Cwd>,
 }
 
 impl<'a> Scanner<'a> {
@@ -684,6 +925,7 @@ impl<'a> Scanner<'a> {
     /// An unresolvable value must clear any earlier binding rather than leave
     /// a stale one to be substituted for it.
     fn bind(&mut self, name: &str, value: Token) {
+        self.temp_vars.remove(name);
         match value {
             Some(v) => self.env.insert(name.to_string(), v),
             None => self.env.remove(name),
@@ -706,13 +948,50 @@ impl<'a> Scanner<'a> {
         let Ok(name) = name.utf8_text(src) else {
             return;
         };
+        let temp = makes_temp_dir(value, src, &self.env);
         let value = literal_of(value, src, &self.env);
         self.bind(name, value);
+        if temp {
+            self.temp_vars.insert(name.to_string());
+        }
     }
 
     fn handle_command(&mut self, node: Node, src: &[u8], depth: usize) {
-        let (tokens, templates) = command_words(node, src, &self.env);
-        self.analyze(&tokens, &templates, depth, Vec::new());
+        let (tokens, templates, temps) = command_words(node, src, &self.env, &self.temp_vars);
+        if let Some(Some(head)) = tokens.first() {
+            match basename(head) {
+                "cd" | "pushd" => {
+                    let arg = tokens
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, t)| !t.as_deref().is_some_and(|t| t.starts_with('-') && t != "-"));
+                    let (target, temp) = match arg {
+                        Some((i, t)) => (t.as_deref(), temps.get(i).copied().unwrap_or(false)),
+                        None => (Some("~"), false),
+                    };
+                    let next: Vec<Cwd> = self.cwds.iter().map(|c| change_dir(c, target, temp)).collect();
+                    if depth == 0 && always_runs(node, src) {
+                        self.cwds.clear();
+                    }
+                    self.add_cwds(next);
+                }
+                "popd" => self.add_cwds(vec![Cwd::Unknown]),
+                _ => {}
+            }
+        }
+        self.analyze(&tokens, &templates, &temps, depth, Vec::new());
+    }
+
+    fn add_cwds(&mut self, next: Vec<Cwd>) {
+        for c in next {
+            if !self.cwds.contains(&c) {
+                self.cwds.push(c);
+            }
+        }
+        if self.cwds.len() > MAX_CWDS {
+            self.cwds = vec![Cwd::Unknown];
+        }
     }
 
     /// Resolve an invocation, following wrapper chains until it reaches
@@ -721,11 +1000,13 @@ impl<'a> Scanner<'a> {
         &mut self,
         tokens: &[Token],
         templates: &[Option<Template>],
+        temps: &[bool],
         depth: usize,
         mut chain: Vec<String>,
     ) {
         let mut tokens = tokens;
         let mut templates = templates;
+        let mut temps = temps;
         loop {
             let Some((head, rest)) = tokens.split_first() else {
                 return;
@@ -739,6 +1020,23 @@ impl<'a> Scanner<'a> {
             }
             let name = basename(raw).to_string();
             chain.push(name.clone());
+
+            if let Some(g) = self.cfg.guarded.get(&name)
+                && !g.safe_paths.is_empty()
+            {
+                match unsafe_target(g, rest, temps.get(1..).unwrap_or_default(), &chain, &self.env, &self.cwds) {
+                    Some(target) => self.findings.push(Finding::Guarded {
+                        name,
+                        action: g.action.unwrap_or(Action::Ask),
+                        chain,
+                        reason: g.reason.clone(),
+                        subcommand: vec![target],
+                        matched: Some("outside safe_paths".to_string()),
+                    }),
+                    None => self.plain_commands.push(name),
+                }
+                return;
+            }
 
             if let Some(g) = self.cfg.guarded.get(&name) {
                 let (mut subcommand, stop) = subcommand_path(rest, &g.value_flags);
@@ -780,6 +1078,7 @@ impl<'a> Scanner<'a> {
                     Wrapped::At(i) => {
                         tokens = &rest[i..];
                         templates = &templates[i + 1..];
+                        temps = &temps[i + 1..];
                         continue;
                     }
                     Wrapped::Dynamic => {
@@ -951,11 +1250,15 @@ fn seed_env(cfg: &Config, cwd: Option<&str>) -> Env {
 }
 
 pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
+    let env = seed_env(cfg, cwd);
+    let start = env.get("PWD").map_or(Cwd::Unknown, |d| Cwd::Known(normalize(d)));
     let mut scanner = Scanner {
         cfg,
         findings: Vec::new(),
-        env: seed_env(cfg, cwd),
+        cwds: vec![start],
+        env,
         plain_commands: Vec::new(),
+        temp_vars: HashSet::new(),
     };
     scanner.scan_source(command, 0);
 

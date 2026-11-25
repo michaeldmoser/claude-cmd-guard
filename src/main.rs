@@ -69,7 +69,13 @@ fn doctor() -> ExitCode {
             g.ask.len(),
             g.deny.len()
         );
-        for (label, list) in [("allow", &g.allow), ("ask", &g.ask), ("deny", &g.deny)] {
+        for (label, list) in [
+            ("allow", &g.allow),
+            ("ask", &g.ask),
+            ("deny", &g.deny),
+            ("safe_paths", &g.safe_paths),
+            ("path_flags", &g.path_flags),
+        ] {
             if !list.is_empty() {
                 println!("               {label}: {}", list.join(", "));
             }

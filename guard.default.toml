@@ -171,6 +171,13 @@ allow = ["list", "status", "version", "repo list", "search"]
 # `get values` can print chart secrets — left on `action`.
 
 
+[[guarded]]
+name = "rm"
+action = "ask"
+reason = "recursive delete outside temp directories"
+path_flags = ["-r", "-R", "--recursive"]
+safe_paths = ["$CLAUDE_PROJECT_DIR", "$TMPDIR", "/tmp", "/private/tmp", "/var/folders"]
+
 # ── Wrappers ────────────────────────────────────────────────────────────────
 # Commands that take another command as an operand. The scanner skips flags,
 # the values of `value_flags`, `VAR=value` assignments and `skip_positionals`

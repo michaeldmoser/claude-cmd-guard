@@ -281,6 +281,33 @@ entry and yours replaces the defaults, so tools can be dropped as well as added.
 A project may ship `.claude/cmd-guard.toml`, but it can only add guards or make
 one stricter. Cloning a hostile repo cannot disarm the hook.
 
+### Path-scoped tools
+
+A guarded tool with `safe_paths` is judged by the paths it touches instead of by
+subcommand. The default config uses this for recursive deletes:
+
+```toml
+[[guarded]]
+name = "rm"
+action = "ask"
+path_flags = ["-r", "-R", "--recursive"]
+safe_paths = ["$CLAUDE_PROJECT_DIR", "$TMPDIR", "/tmp", "/private/tmp", "/var/folders"]
+```
+
+When one of `path_flags` is present (or always, if none are listed), every
+operand must sit strictly below a safe root, or come from a variable assigned by
+`mktemp` earlier in the same command, so `V=$(mktemp -d); trap 'rm -rf "$V"'
+EXIT` stays quiet. Relative operands are resolved against every directory the
+command could be in. A `cd` that always runs (a statement of its own, or one
+reached only through other `cd`s in an `&&` chain) moves there and is assumed
+to succeed; one that may not run (inside `if`, a loop, a subshell, a pipeline,
+after `||` or after another command's `&&`) only adds a possibility. So
+`cd ~ && rm -rf .ssh` and `cd ~; if x; then cd repo; fi; rm -rf .ssh` both ask. Anything else gets `action`: a
+path outside the roots, `~`, `..`, a root itself, a top-level glob such as
+`rm -rf *`, anything under a `.git` directory, an operand built at runtime, a
+relative path over `ssh`, and targets fed through `xargs`. A project config
+cannot add or widen `safe_paths`.
+
 ## Known limitations
 
 - **Opaque scripts.** `./deploy.sh`, `bash deploy.sh` or `bash "$SCRIPT"` may
