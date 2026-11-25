@@ -57,6 +57,8 @@ pub struct Guarded {
     #[serde(default)]
     pub templated: Vec<String>,
     #[serde(default)]
+    pub ask_operands: Vec<OperandRule>,
+    #[serde(default)]
     pub safe_paths: Vec<String>,
     #[serde(default)]
     pub path_flags: Vec<String>,
@@ -69,6 +71,13 @@ pub struct FlagRule {
     pub flags: Vec<String>,
     #[serde(default)]
     pub safe_values: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperandRule {
+    pub subcommand: String,
+    pub operands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -260,6 +269,7 @@ impl Config {
                     existing.deny.extend(g.deny.clone());
                     existing.ask.extend(g.ask.clone());
                     existing.ask_flags.extend(g.ask_flags.clone());
+                    existing.ask_operands.extend(g.ask_operands.clone());
                 })
                 .or_insert_with(|| Guarded {
                     allow: Vec::new(),

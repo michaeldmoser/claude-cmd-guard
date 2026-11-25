@@ -308,6 +308,24 @@ path outside the roots, `~`, `..`, a root itself, a top-level glob such as
 relative path over `ssh`, and targets fed through `xargs`. A project config
 cannot add or widen `safe_paths`.
 
+### Operand rules
+
+Subcommand patterns stop at the first flag, so they cannot see `production`
+in `git push --force origin HEAD:production`. `ask_operands` globs every
+operand after a matched subcommand instead, skipping flags and the values of
+`value_flags`:
+
+```toml
+[[guarded]]
+name = "git"
+action = "defer"
+value_flags = ["-C", "-c", "--git-dir", "--work-tree", "-o", "--push-option", "--repo"]
+ask_operands = [{ subcommand = "push", operands = ["production", "+production", "*:production", "*:refs/heads/production", "refs/heads/production"] }]
+```
+
+An operand built at runtime asks whenever its literal parts could still match,
+so `"$BRANCH"` asks and `$sha:refs/heads/staging` does not.
+
 ## Known limitations
 
 - **Opaque scripts.** `./deploy.sh`, `bash deploy.sh` or `bash "$SCRIPT"` may

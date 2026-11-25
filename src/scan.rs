@@ -183,6 +183,65 @@ enum Part {
 
 type Template = Vec<Part>;
 
+#[derive(Debug, Clone, Default)]
+struct Word {
+    temp: bool,
+    shape: Option<Template>,
+    dashed: bool,
+}
+
+impl Word {
+    fn looks_like_flag(&self, token: &Token) -> bool {
+        match token.as_deref() {
+            Some(t) => t.starts_with('-') && t.len() > 1,
+            None => self.dashed,
+        }
+    }
+}
+
+fn operand_escalation(g: &crate::config::Guarded, rest: &[Token], words: &[Word]) -> Option<String> {
+    if g.ask_operands.is_empty() {
+        return None;
+    }
+    let mut positional = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let word = words.get(i).cloned().unwrap_or_default();
+        if !after_ddash && rest[i].as_deref() == Some("--") {
+            after_ddash = true;
+        } else if !after_ddash && word.looks_like_flag(&rest[i]) {
+            if rest[i].as_deref().is_some_and(|t| !t.contains('=') && g.value_flags.iter().any(|f| f == t)) {
+                i += 1;
+            }
+        } else {
+            positional.push(i);
+        }
+        i += 1;
+    }
+    g.ask_operands.iter().find_map(|rule| {
+        let n = rule.subcommand.split_whitespace().count();
+        let path = positional
+            .iter()
+            .take(n)
+            .map(|&i| rest[i].clone())
+            .collect::<Option<Vec<String>>>()?;
+        if path.len() < n || !subcommand_matches(&rule.subcommand, &path) {
+            return None;
+        }
+        positional.iter().skip(n).find_map(|&i| {
+            let shape = words.get(i).and_then(|w| w.shape.as_ref());
+            let hit = match (rest[i].as_deref(), shape) {
+                (Some(t), _) => rule.operands.iter().any(|p| glob_token(p, t)),
+                (None, Some(s)) => rule.operands.iter().any(|p| template_may_match(p, s)),
+                (None, None) => true,
+            };
+            let shown = rest[i].clone().unwrap_or_else(|| shape.map_or_else(|| "…".to_string(), render_template));
+            hit.then(|| format!("{shown} on {}", rule.subcommand))
+        })
+    })
+}
+
 fn pattern_fits(pattern: &str, path: &[String], template: Option<&Template>, must: bool) -> bool {
     let tokens: Vec<&str> = pattern.split_whitespace().collect();
     let Some(t) = template.filter(|_| tokens.len() > path.len()) else {
@@ -572,7 +631,7 @@ fn safe_target(p: &str, roots: &[String], cwds: &[Cwd], remote: bool) -> bool {
 fn unsafe_target(
     g: &crate::config::Guarded,
     rest: &[Token],
-    temps: &[bool],
+    temps: &[Word],
     chain: &[String],
     env: &Env,
     cwds: &[Cwd],
@@ -581,7 +640,7 @@ fn unsafe_target(
     let mut targets = Vec::new();
     let mut after_ddash = false;
     for (i, t) in rest.iter().enumerate() {
-        let temp = temps.get(i).copied().unwrap_or(false);
+        let temp = temps.get(i).is_some_and(|w| w.temp);
         match t.as_deref() {
             Some("--") if !after_ddash => after_ddash = true,
             Some(text) if !after_ddash && text.starts_with('-') && text.len() > 1 => {
@@ -698,7 +757,7 @@ fn command_words(
     src: &[u8],
     env: &Env,
     temp_vars: &HashSet<String>,
-) -> (Vec<Token>, Vec<Option<Template>>, Vec<bool>) {
+) -> (Vec<Token>, Vec<Option<Template>>, Vec<Word>) {
     let mut tokens = Vec::new();
     let mut templates = Vec::new();
     let mut temps = Vec::new();
@@ -707,7 +766,14 @@ fn command_words(
         loop {
             if matches!(cursor.field_name(), Some("name") | Some("argument")) {
                 let token = literal_of(cursor.node(), src, env);
-                temps.push(token.is_none() && temp_rooted(cursor.node(), src, env, temp_vars));
+                temps.push(match token {
+                    Some(_) => Word::default(),
+                    None => Word {
+                        temp: temp_rooted(cursor.node(), src, env, temp_vars),
+                        shape: template_of(cursor.node(), src, env, true),
+                        dashed: cursor.node().utf8_text(src).is_ok_and(|t| t.starts_with('-')),
+                    },
+                });
                 templates.push(match token {
                     Some(_) => None,
                     None => operand_template(cursor.node(), src, env),
@@ -967,7 +1033,7 @@ impl<'a> Scanner<'a> {
                         .skip(1)
                         .find(|(_, t)| !t.as_deref().is_some_and(|t| t.starts_with('-') && t != "-"));
                     let (target, temp) = match arg {
-                        Some((i, t)) => (t.as_deref(), temps.get(i).copied().unwrap_or(false)),
+                        Some((i, t)) => (t.as_deref(), temps.get(i).is_some_and(|w| w.temp)),
                         None => (Some("~"), false),
                     };
                     let next: Vec<Cwd> = self.cwds.iter().map(|c| change_dir(c, target, temp)).collect();
@@ -1000,7 +1066,7 @@ impl<'a> Scanner<'a> {
         &mut self,
         tokens: &[Token],
         templates: &[Option<Template>],
-        temps: &[bool],
+        temps: &[Word],
         depth: usize,
         mut chain: Vec<String>,
     ) {
@@ -1055,6 +1121,11 @@ impl<'a> Scanner<'a> {
                     matched = Some("--help".to_string());
                 } else if action < Action::Ask
                     && let Some(hit) = flag_escalation(g, &subcommand, rest, templated.map(|(i, _)| i))
+                {
+                    action = Action::Ask;
+                    matched = Some(hit);
+                } else if action < Action::Ask
+                    && let Some(hit) = operand_escalation(g, rest, temps.get(1..).unwrap_or_default())
                 {
                     action = Action::Ask;
                     matched = Some(hit);

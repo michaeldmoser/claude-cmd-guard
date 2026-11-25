@@ -1096,3 +1096,59 @@ fn shipped_defaults_guard_recursive_deletes() {
     assert_eq!(scan_in("rm -rf /etc/ssl", &c, None).action(), Some(Action::Ask));
     assert_eq!(scan_in("rm -rf /tmp/x", &c, None).action(), None);
 }
+
+fn git_cfg() -> Config {
+    Config::parse(
+        r#"
+[[guarded]]
+name = "git"
+action = "defer"
+value_flags = ["-C", "-c", "--git-dir", "--work-tree", "-o", "--push-option", "--repo"]
+ask_operands = [{ subcommand = "push", operands = ["production", "+production", "*:production", "*:refs/heads/production", "refs/heads/production"] }]
+"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_push_to_production_asks() {
+    for cmd in [
+        "git push origin production",
+        "git push --force origin HEAD:production",
+        "git push origin +HEAD:production",
+        "git push origin abc123:refs/heads/production",
+        "git -C /repo push -q origin origin/main:refs/heads/production",
+        "git push --delete origin production",
+        r#"G=$(command -v git); $G push origin HEAD:production"#,
+        r#"git push origin "$BRANCH""#,
+        r#"git push origin "refs/heads/$b:refs/heads/$b""#,
+        "git push origin $(git branch --show-current)",
+    ] {
+        assert_eq!(scan(cmd, &git_cfg()).action(), Some(Action::Ask), "{cmd}");
+    }
+}
+
+#[test]
+fn other_pushes_and_git_calls_stay_quiet() {
+    for cmd in [
+        "git push",
+        "git push -u origin HEAD",
+        "git push origin pla-123-fix-thing",
+        "git push --force-with-lease=staging:abc origin HEAD:refs/heads/staging",
+        r#"git -C "$W" push -q origin main"#,
+        r#"git -C $r push --force-with-lease=staging:$gh origin $gl:refs/heads/staging"#,
+        r#"git -C $C push -q --force-with-lease=staging:$(git -C $C rev-parse origin/staging) origin origin/main:refs/heads/staging"#,
+        "git log origin/production -5",
+        "git fetch origin production",
+        "git status",
+    ] {
+        assert_eq!(scan(cmd, &git_cfg()).action(), None, "{cmd}");
+    }
+}
+
+#[test]
+fn a_project_config_can_add_ask_operands() {
+    let mut c = Config::parse("[[guarded]]\nname = \"git\"\naction = \"defer\"\n").unwrap();
+    c.merge_project_for_test(git_cfg());
+    assert_eq!(scan("git push origin production", &c).action(), Some(Action::Ask));
+}
