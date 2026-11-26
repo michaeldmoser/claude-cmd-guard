@@ -1235,3 +1235,16 @@ fn a_runtime_valued_assignment_does_not_hide_what_a_wrapper_runs() {
         assert!(scan(cmd, &cfg()).action().is_some(), "{cmd}");
     }
 }
+
+#[test]
+fn an_unquoted_expansion_splits_into_words() {
+    for cmd in [
+        r#"X="aws s3 rm s3://b/k"; $X"#,
+        r#"X="kubectl delete pod x"; $X"#,
+        r#"X=""; $X kubectl delete pod x"#,
+        r#"X="kubectl delete"; ${X}s pod"#,
+    ] {
+        assert_trips(cmd);
+    }
+    assert_quiet(r#"X="echo hi there"; $X"#);
+}

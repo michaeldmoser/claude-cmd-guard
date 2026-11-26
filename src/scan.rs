@@ -794,6 +794,35 @@ fn command_tokens(node: Node, src: &[u8], env: &Env) -> Vec<Token> {
     command_words(node, src, env).0
 }
 
+fn unwrap_name(node: Node) -> Node {
+    match node.kind() {
+        "command_name" if node.named_child_count() == 1 => node.named_child(0).unwrap_or(node),
+        _ => node,
+    }
+}
+
+fn split_expansion(node: Node, src: &[u8], env: &Env) -> Option<Vec<String>> {
+    let inner = unwrap_name(node);
+    if !matches!(inner.kind(), "simple_expansion" | "expansion") {
+        return None;
+    }
+    let value = literal_of(inner, src, env)?;
+    (value.is_empty() || value.contains(char::is_whitespace))
+        .then(|| value.split_whitespace().map(str::to_string).collect())
+}
+
+fn splits_inside(node: Node, src: &[u8], env: &Env) -> bool {
+    let inner = unwrap_name(node);
+    if inner.kind() != "concatenation" {
+        return false;
+    }
+    let mut cursor = inner.walk();
+    inner.children(&mut cursor).any(|c| {
+        matches!(c.kind(), "simple_expansion" | "expansion")
+            && literal_of(c, src, env).is_some_and(|v| v.contains(char::is_whitespace))
+    })
+}
+
 fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<Template>>, Vec<Word>) {
     let mut tokens = Vec::new();
     let mut templates = Vec::new();
@@ -801,8 +830,16 @@ fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<T
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
-            if matches!(cursor.field_name(), Some("name") | Some("argument")) {
-                let token = literal_of(cursor.node(), src, env);
+            if matches!(cursor.field_name(), Some("name") | Some("argument"))
+                && let Some(words) = split_expansion(cursor.node(), src, env)
+            {
+                for word in words {
+                    tokens.push(Some(word));
+                    templates.push(None);
+                    temps.push(Word::default());
+                }
+            } else if matches!(cursor.field_name(), Some("name") | Some("argument")) {
+                let token = literal_of(cursor.node(), src, env).filter(|_| !splits_inside(cursor.node(), src, env));
                 temps.push(match token {
                     Some(_) => Word::default(),
                     None => Word {
