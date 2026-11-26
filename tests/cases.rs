@@ -1248,3 +1248,26 @@ fn an_unquoted_expansion_splits_into_words() {
     }
     assert_quiet(r#"X="echo hi there"; $X"#);
 }
+
+#[test]
+fn a_variable_holding_a_looked_up_binary_resolves_to_that_tool() {
+    for cmd in [
+        r#"T=$(whence -p tmux); $T list-sessions"#,
+        r#"T="$(command -v tmux)"; "$T" capture-pane -p"#,
+        r#"J=$(which jq); echo '{}' | $J ."#,
+        r#"B=$(whence -p tmux); T="$B -L probe -f /dev/null"; $T capture-pane -p"#,
+        r#"R=$(command -v -p rg); $R foo"#,
+    ] {
+        assert_quiet(cmd);
+    }
+    for cmd in [
+        r#"A=$(command -v aws); $A s3 rm s3://b/k"#,
+        r#"K="$(command -v kubectl)"; "$K" delete pod x"#,
+        r#"K=$(which kubectl); $K delete pod x"#,
+        r#"T=$(command -v tmux || echo kubectl); $T delete pod x"#,
+        r#"T=$(command -v "$X"); $T"#,
+        r#"T=$(command -v tmux); T=$(date); $T"#,
+    ] {
+        assert_trips(cmd);
+    }
+}

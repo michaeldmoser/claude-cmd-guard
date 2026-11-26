@@ -441,7 +441,7 @@ fn expansion_name<'s>(node: Node, src: &'s [u8]) -> Option<&'s str> {
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
 }
 
-fn mktemp_call(node: Node) -> Option<Node> {
+fn substituted_command(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
     let sub = match node.kind() {
         "command_substitution" => node,
@@ -472,8 +472,19 @@ fn starts_with_tmpdir(node: Node, src: &[u8]) -> bool {
     })
 }
 
+fn binary_lookup(node: Node, src: &[u8], env: &Env) -> Token {
+    let (tokens, _, _) = command_words(substituted_command(node)?, src, env);
+    let words: Vec<&str> = tokens.iter().map(|t| t.as_deref()).collect::<Option<_>>()?;
+    let tool = match words.as_slice() {
+        ["command", "-v", tool] | ["command", "-v", "-p", tool] | ["command", "-p", "-v", tool] => tool,
+        ["whence", "-p", tool] | ["which", tool] => tool,
+        _ => return None,
+    };
+    (!tool.is_empty() && !tool.starts_with('-') && !tool.contains(char::is_whitespace)).then(|| tool.to_string())
+}
+
 fn mktemp_dir(node: Node, src: &[u8], env: &Env) -> Option<Option<String>> {
-    let cmd = mktemp_call(node)?;
+    let cmd = substituted_command(node)?;
     let mut cursor = cmd.walk();
     let words: Vec<Node> = cmd
         .children(&mut cursor)
@@ -1092,7 +1103,7 @@ impl<'a> Scanner<'a> {
         };
         let value = match mktemp_dir(value, src, &self.env) {
             Some(dir) => dir.map(|d| format!("{d}/mktemp-{name}")),
-            None => literal_of(value, src, &self.env),
+            None => binary_lookup(value, src, &self.env).or_else(|| literal_of(value, src, &self.env)),
         };
         self.bind(name, value);
     }

@@ -56,7 +56,7 @@ context = "- prod markers: -production"
     .unwrap()
 }
 
-const UNRESOLVED: &str = r#"T=$(command -v tmux); $T list-sessions"#;
+const UNRESOLVED: &str = r#"T=$(pick-tmux); $T list-sessions"#;
 
 fn reviewed(command: &str, c: &Config) -> claude_cmd_guard::scan::Report {
     let mut r = scan(command, c);
