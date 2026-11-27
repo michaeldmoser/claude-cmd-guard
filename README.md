@@ -195,6 +195,23 @@ A flag listed in `safe_values` passes only with one of those values, compared
 case-insensitively. A missing value, or any argument built at runtime, asks.
 The reason names the flag, never its value. A project config can add rules.
 
+`except` lists subcommand patterns a rule skips, so a narrower rule can cover
+them instead. An operand carrying `?`, `#` or `..` is never excepted, since a
+glob could otherwise match a different endpoint behind it:
+
+```toml
+[[guarded.ask_flags]]
+subcommand = "api"
+except = ["api projects/*/merge_requests/*/discussions/*/notes"]
+flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
+safe_values = { "-X" = ["GET", "HEAD"], "--method" = ["GET", "HEAD"] }
+
+[[guarded.ask_flags]]
+subcommand = "api projects/*/merge_requests/*/discussions/*/notes"
+flags = ["-X", "--method"]
+safe_values = { "-X" = ["GET", "HEAD", "POST"], "--method" = ["GET", "HEAD", "POST"] }
+```
+
 ### `templated` operands may carry runtime parts
 
 A runtime value normally ends the subcommand path, so

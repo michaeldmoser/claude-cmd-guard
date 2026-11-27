@@ -71,6 +71,8 @@ pub struct FlagRule {
     pub flags: Vec<String>,
     #[serde(default)]
     pub safe_values: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub except: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

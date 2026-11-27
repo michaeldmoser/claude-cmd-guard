@@ -1271,3 +1271,45 @@ fn a_variable_holding_a_looked_up_binary_resolves_to_that_tool() {
         assert_trips(cmd);
     }
 }
+
+#[test]
+fn an_ask_flags_rule_can_except_endpoints_a_narrower_rule_covers() {
+    let c = Config::parse(
+        r#"
+[[guarded]]
+name = "glab"
+action = "ask"
+templated = ["api"]
+allow = ["api *"]
+[[guarded.ask_flags]]
+subcommand = "api"
+except = ["api projects/*/merge_requests/*/discussions/*/notes"]
+flags = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]
+safe_values = { "-X" = ["GET", "HEAD"], "--method" = ["GET", "HEAD"] }
+[[guarded.ask_flags]]
+subcommand = "api projects/*/merge_requests/*/discussions/*/notes"
+flags = ["-X", "--method"]
+safe_values = { "-X" = ["GET", "HEAD", "POST"], "--method" = ["GET", "HEAD", "POST"] }
+"#,
+    )
+    .unwrap();
+    let notes = "projects/airdnallc%2Fuplisting%2Fuplisting-api/merge_requests/37/discussions/14d4e11f/notes";
+    for cmd in [
+        format!("glab api {notes} -X POST -f body=thanks"),
+        format!(r#"glab api "{notes}" -X POST --field body="fixed in abc123""#),
+        format!("glab api {notes} -f body=thanks"),
+    ] {
+        assert_eq!(scan(&cmd, &c).action(), Some(Action::Allow), "{cmd}");
+    }
+    for cmd in [
+        format!("glab api {notes}/5 -X PUT -f body=x"),
+        format!("glab api {notes}/5 -X DELETE"),
+        "glab api projects/1/merge_requests/37/notes -X POST -f body=x".to_string(),
+        "glab api projects/1/variables -X POST -f key=A".to_string(),
+        "glab api 'projects/1/variables?x=/merge_requests/1/discussions/2/notes' -X POST".to_string(),
+        "glab api projects/1/merge_requests/1/discussions/../../../variables/notes -X POST".to_string(),
+        r#"glab api "projects/$P/merge_requests/$I/discussions/$D/notes" -X POST -f body=x"#.to_string(),
+    ] {
+        assert_eq!(scan(&cmd, &c).action(), Some(Action::Ask), "{cmd}");
+    }
+}

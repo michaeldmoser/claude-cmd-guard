@@ -360,6 +360,11 @@ fn asks_for_help(g: &crate::config::Guarded, rest: &[Token]) -> bool {
     })
 }
 
+fn excepted(rule: &crate::config::FlagRule, path: &[String]) -> bool {
+    let plain = path.iter().all(|t| !t.contains(['?', '#']) && !t.contains(".."));
+    plain && rule.except.iter().any(|p| subcommand_matches(p, path))
+}
+
 fn flag_escalation(
     g: &crate::config::Guarded,
     path: &[String],
@@ -368,7 +373,7 @@ fn flag_escalation(
 ) -> Option<String> {
     g.ask_flags
         .iter()
-        .filter(|rule| subcommand_matches(&rule.subcommand, path))
+        .filter(|rule| subcommand_matches(&rule.subcommand, path) && !excepted(rule, path))
         .find_map(|rule| first_flag_hit(rule, rest, templated).map(|hit| format!("{hit} on {}", rule.subcommand)))
 }
 
