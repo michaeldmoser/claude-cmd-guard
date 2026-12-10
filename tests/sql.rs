@@ -289,6 +289,17 @@ fn the_reason_names_the_sql_verdict() {
 }
 
 #[test]
+fn the_reason_says_when_the_sql_overrules_the_target_rule() {
+    let r = scan("db prod -c 'select 1'", &cfg());
+    assert!(r.reason().contains("rule `prod` asked - sql read-only -> allowed"), "{}", r.reason());
+    let r = scan("db prod -c 'truncate t'", &cfg());
+    assert!(r.reason().contains("rule `prod` asked - sql denied: stmt:truncate -> denied"), "{}", r.reason());
+    let r = scan("db prod -c 'update t set x = 1 where id = 1'", &cfg());
+    assert!(r.reason().contains("asked by rule `prod` - sql write: stmt:update"), "{}", r.reason());
+    assert!(!r.reason().contains("->"), "{}", r.reason());
+}
+
+#[test]
 fn shipped_defaults_classify_heroku_pg_psql() {
     let d = Config::defaults();
     assert_eq!(scan("heroku pg:psql -a app -c 'select 1'", &d).action(), Some(Action::Allow));

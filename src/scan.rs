@@ -37,6 +37,7 @@ pub enum Finding {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlNote {
+    pub target: Action,
     pub verdict: String,
     pub statements: Vec<String>,
     pub blockers: Vec<String>,
@@ -62,19 +63,25 @@ impl Finding {
                 } else {
                     format!("{invocation} invoked")
                 };
-                match matched {
-                    Some(p) => s.push_str(&format!(" - {} by rule `{p}`", match action {
-                        Action::Allow => "allowed",
-                        Action::Defer => "deferred",
-                        Action::Ask => "asked",
-                        Action::Deny => "denied",
-                    })),
-                    None => s.push_str(" - no subcommand rule matched"),
+                let verb = |a: Action| match a {
+                    Action::Allow => "allowed",
+                    Action::Defer => "deferred",
+                    Action::Ask => "asked",
+                    Action::Deny => "denied",
+                };
+                let overruled = sql.as_ref().filter(|n| n.target != *action);
+                match (matched, overruled) {
+                    (Some(p), Some(n)) => s.push_str(&format!(" - rule `{p}` {}", verb(n.target))),
+                    (Some(p), None) => s.push_str(&format!(" - {} by rule `{p}`", verb(*action))),
+                    (None, _) => s.push_str(" - no subcommand rule matched"),
                 }
                 if let Some(note) = sql {
                     s.push_str(&format!(" - sql {}", note.verdict));
                     if !note.blockers.is_empty() {
                         s.push_str(&format!(": {}", note.blockers.join(", ")));
+                    }
+                    if overruled.is_some() {
+                        s.push_str(&format!(" -> {}", verb(*action)));
                     }
                 }
                 if let Some(r) = reason {
@@ -1640,6 +1647,7 @@ impl<'a> Scanner<'a> {
                 };
                 let mut sql = None;
                 if let Some(policy) = sql_policy(g, &call) {
+                    let target = action;
                     let verdict = self.sql_verdict(&policy, &call, input.stdin.as_ref());
                     action = if action == Action::Deny || verdict.denied.is_some() {
                         Action::Deny
@@ -1656,6 +1664,7 @@ impl<'a> Scanner<'a> {
                         a
                     };
                     sql = Some(SqlNote {
+                        target,
                         verdict: verdict.label().to_string(),
                         blockers: verdict.blockers(),
                         statements: verdict.statements,
