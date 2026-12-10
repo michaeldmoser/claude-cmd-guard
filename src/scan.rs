@@ -27,11 +27,19 @@ pub enum Finding {
         reason: Option<String>,
         subcommand: Vec<String>,
         matched: Option<String>,
+        sql: Option<SqlNote>,
     },
     Unresolved {
         what: String,
         action: Action,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlNote {
+    pub verdict: String,
+    pub statements: Vec<String>,
+    pub blockers: Vec<String>,
 }
 
 impl Finding {
@@ -43,7 +51,7 @@ impl Finding {
 
     pub fn describe(&self) -> String {
         match self {
-            Finding::Guarded { name, chain, reason, subcommand, matched, action } => {
+            Finding::Guarded { name, chain, reason, subcommand, matched, action, sql } => {
                 let invocation = if subcommand.is_empty() {
                     format!("`{name}`")
                 } else {
@@ -62,6 +70,12 @@ impl Finding {
                         Action::Deny => "denied",
                     })),
                     None => s.push_str(" - no subcommand rule matched"),
+                }
+                if let Some(note) = sql {
+                    s.push_str(&format!(" - sql {}", note.verdict));
+                    if !note.blockers.is_empty() {
+                        s.push_str(&format!(": {}", note.blockers.join(", ")));
+                    }
                 }
                 if let Some(r) = reason {
                     s.push_str(&format!(" ({r})"));
@@ -188,6 +202,7 @@ struct Word {
     shape: Option<Template>,
     dashed: bool,
     assigns: bool,
+    bare: bool,
 }
 
 impl Word {
@@ -862,6 +877,10 @@ fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<T
                         shape: template_of(cursor.node(), src, env, true),
                         dashed: cursor.node().utf8_text(src).is_ok_and(|t| t.starts_with('-')),
                         assigns: cursor.node().utf8_text(src).is_ok_and(is_assignment),
+                        bare: !matches!(
+                            unwrap_name(cursor.node()).kind(),
+                            "string" | "raw_string" | "ansi_c_string" | "translated_string"
+                        ),
                     },
                 });
                 templates.push(match token {
@@ -876,6 +895,320 @@ fn command_words(node: Node, src: &[u8], env: &Env) -> (Vec<Token>, Vec<Option<T
         }
     }
     (tokens, templates, temps)
+}
+
+#[derive(Debug, Clone)]
+enum Stdin {
+    Inherited,
+    Text(String),
+    File(Token),
+    Opaque(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct Input {
+    stdin: Option<Stdin>,
+    assigns: Vec<(String, Token)>,
+}
+
+fn heredoc_text(redirect: Node, src: &[u8]) -> Option<String> {
+    let mut cursor = redirect.walk();
+    let children: Vec<Node> = redirect.children(&mut cursor).collect();
+    let quoted = children
+        .iter()
+        .find(|c| c.kind() == "heredoc_start")
+        .and_then(|c| c.utf8_text(src).ok())
+        .is_some_and(|t| t.contains(['\'', '"', '\\']));
+    let Some(body) = children.iter().find(|c| c.kind() == "heredoc_body") else {
+        return Some(String::new());
+    };
+    let text = body.utf8_text(src).ok()?;
+    if !quoted {
+        let mut c = body.walk();
+        let expands = body.named_children(&mut c).any(|n| n.kind() != "heredoc_content");
+        let escapes = ["\\\\", "\\$", "\\`", "\\\n"].iter().any(|e| text.contains(e));
+        if expands || escapes {
+            return None;
+        }
+    }
+    Some(text.to_string())
+}
+
+fn is_cat(node: Node, src: &[u8], env: &Env) -> bool {
+    node.kind() == "command"
+        && matches!(command_tokens(node, src, env).as_slice(), [Some(c)] if basename(c) == "cat")
+}
+
+fn heredoc_stdin(redirect: Node, src: &[u8]) -> Stdin {
+    heredoc_text(redirect, src).map_or_else(|| Stdin::Opaque("a heredoc with expansions".into()), Stdin::Text)
+}
+
+fn input_redirect(node: Node, src: &[u8], env: &Env) -> Option<Stdin> {
+    let mut cursor = node.walk();
+    let redirects: Vec<Node> = node.children(&mut cursor).collect();
+    redirects.into_iter().rev().find_map(|r| match r.kind() {
+        "heredoc_redirect" => Some(heredoc_stdin(r, src)),
+        "herestring_redirect" => Some(
+            r.named_child(0)
+                .and_then(|v| literal_of(v, src, env))
+                .map_or_else(|| Stdin::Opaque("a here-string built at runtime".into()), Stdin::Text),
+        ),
+        "file_redirect" => {
+            let mut c = r.walk();
+            let ops: Vec<&str> = r.children(&mut c).filter(|t| !t.is_named()).map(|t| t.kind()).collect();
+            if ops == ["<"] {
+                Some(Stdin::File(r.child_by_field_name("destination").and_then(|d| literal_of(d, src, env))))
+            } else if ops.iter().any(|o| o.starts_with('<')) {
+                Some(Stdin::Opaque("an unusual input redirect".into()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+fn producer_output(node: Node, src: &[u8], env: &Env) -> Stdin {
+    if node.kind() == "redirected_statement"
+        && node.child_by_field_name("body").is_some_and(|b| is_cat(b, src, env))
+    {
+        let mut cursor = node.walk();
+        if let Some(h) = node.children(&mut cursor).find(|c| c.kind() == "heredoc_redirect") {
+            return heredoc_stdin(h, src);
+        }
+    }
+    if node.kind() != "command" {
+        return Stdin::Opaque("stdin from a compound command".into());
+    }
+    let tokens = command_tokens(node, src, env);
+    let Some(words) = tokens.iter().map(|t| t.as_deref()).collect::<Option<Vec<&str>>>() else {
+        return Stdin::Opaque("stdin built at runtime".into());
+    };
+    match words.split_first() {
+        Some((head, args)) if basename(head) == "echo" => {
+            let args: Vec<&str> = args.iter().copied().skip_while(|a| matches!(*a, "-n" | "-e" | "-E")).collect();
+            Stdin::Text(args.join(" "))
+        }
+        Some((head, [only])) if basename(head) == "printf" && !only.contains('%') => {
+            Stdin::Text(only.replace("\\n", "\n"))
+        }
+        Some((head, [fmt, rest @ ..])) if basename(head) == "printf" && matches!(*fmt, "%s\\n" | "%s\n") => {
+            Stdin::Text(rest.join("\n"))
+        }
+        Some((head, _)) => Stdin::Opaque(format!("stdin from `{}`", basename(head))),
+        None => Stdin::Opaque("stdin from an empty command".into()),
+    }
+}
+
+fn stdin_of(node: Node, src: &[u8], env: &Env) -> Stdin {
+    if let Some(s) = input_redirect(node, src, env) {
+        return s;
+    }
+    let mut n = node;
+    while let Some(parent) = n.parent() {
+        match parent.kind() {
+            "redirected_statement" if parent.child_by_field_name("body").is_some_and(|b| b.id() == n.id()) => {
+                if let Some(s) = input_redirect(parent, src, env) {
+                    return s;
+                }
+                n = parent;
+            }
+            "pipeline" => {
+                let mut cursor = parent.walk();
+                let members: Vec<Node> = parent.named_children(&mut cursor).collect();
+                return match members.iter().position(|m| m.id() == n.id()) {
+                    Some(i) if i > 0 => producer_output(members[i - 1], src, env),
+                    _ => match parent.parent().filter(|p| p.kind() == "heredoc_redirect") {
+                        Some(h) => match h.parent().and_then(|r| r.child_by_field_name("body")) {
+                            Some(b) if is_cat(b, src, env) => heredoc_stdin(h, src),
+                            _ => Stdin::Opaque("stdin from a pipeline".into()),
+                        },
+                        None => Stdin::Inherited,
+                    },
+                };
+            }
+            _ => return Stdin::Inherited,
+        }
+    }
+    Stdin::Inherited
+}
+
+fn prefix_assigns(node: Node, src: &[u8], env: &Env) -> Vec<(String, Token)> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|c| c.kind() == "variable_assignment")
+        .filter_map(|a| {
+            let name = a.child_by_field_name("name")?.utf8_text(src).ok()?.to_string();
+            let value = a.child_by_field_name("value").map_or(Some(String::new()), |v| literal_of(v, src, env));
+            Some((name, value))
+        })
+        .collect()
+}
+
+fn flag_occurrences(rest: &[Token], flag: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if let Some(t) = rest[i].as_deref() {
+            if t == "--" {
+                break;
+            }
+            if t == flag {
+                if let Some(v) = rest.get(i + 1) {
+                    out.push(v.clone());
+                }
+                i += 2;
+                continue;
+            }
+            if flag.starts_with("--") {
+                if let Some(v) = t.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                    out.push(Some(v.to_string()));
+                }
+            } else if flag.len() == 2 && t.len() > 2 && t.starts_with(flag) {
+                out.push(Some(t[2..].to_string()));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hit {
+    No,
+    Maybe,
+    Yes,
+}
+
+fn any_hit(values: impl IntoIterator<Item = Token>, patterns: &[String]) -> Hit {
+    values.into_iter().fold(Hit::No, |acc, v| {
+        acc.max(match v {
+            Some(t) if patterns.iter().any(|p| glob_token(p, &t)) => Hit::Yes,
+            Some(_) => Hit::No,
+            None => Hit::Maybe,
+        })
+    })
+}
+
+struct Call<'c> {
+    path: &'c [String],
+    stop: Option<usize>,
+    rest: &'c [Token],
+    words: &'c [Word],
+    assigns: &'c [(String, Token)],
+}
+
+fn positionals(call: &Call, takes_value: impl Fn(&str) -> bool) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < call.rest.len() {
+        let word = call.words.get(i).cloned().unwrap_or_default();
+        match call.rest[i].as_deref() {
+            Some("--") => {
+                out.extend(call.rest[i + 1..].iter().cloned());
+                break;
+            }
+            Some(t) if t.starts_with('-') && t.len() > 1 => {
+                if !t.contains('=') && takes_value(t) {
+                    i += 1;
+                }
+            }
+            None if word.dashed => {}
+            other => out.push(other.map(str::to_string)),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn rule_hit(rule: &crate::config::SqlRule, g: &crate::config::Guarded, call: &Call) -> Hit {
+    if let Some(p) = &rule.subcommand
+        && !subcommand_matches(p, call.path)
+    {
+        let tokens: Vec<&str> = p.split_whitespace().collect();
+        let prefix_ok =
+            tokens.len() > call.path.len() && tokens.iter().zip(call.path).all(|(p, s)| glob_token(p, s));
+        return if call.stop.is_some() && prefix_ok { Hit::Maybe } else { Hit::No };
+    }
+    if rule.flag_values.is_empty() && rule.operands.is_empty() && rule.env_values.is_empty() {
+        return Hit::Yes;
+    }
+    let mut hit = Hit::No;
+    for (flag, patterns) in &rule.flag_values {
+        hit = hit.max(any_hit(flag_occurrences(call.rest, flag), patterns));
+    }
+    if !rule.operands.is_empty() {
+        let takes_value = |t: &str| {
+            g.value_flags.iter().chain(&rule.command_flags).chain(&rule.file_flags).any(|f| f == t)
+                || rule.flag_values.contains_key(t)
+        };
+        hit = hit.max(any_hit(positionals(call, takes_value), &rule.operands));
+    }
+    for (name, patterns) in &rule.env_values {
+        let values = call.assigns.iter().filter(|(n, _)| n == name || n == "?").map(|(_, v)| v.clone());
+        hit = hit.max(any_hit(values, patterns));
+    }
+    hit
+}
+
+struct SqlPolicy {
+    read_only: Action,
+    write: Action,
+    deny: Vec<String>,
+    ask_tables: Vec<String>,
+    ask_columns: Vec<String>,
+    command_flags: Vec<String>,
+    file_flags: Vec<String>,
+    stdin: bool,
+}
+
+fn union(into: &mut Vec<String>, from: &[String]) {
+    for x in from {
+        if !into.contains(x) {
+            into.push(x.clone());
+        }
+    }
+}
+
+fn sql_policy(g: &crate::config::Guarded, call: &Call) -> Option<SqlPolicy> {
+    let mut chosen: Vec<&crate::config::SqlRule> = Vec::new();
+    let mut certain = false;
+    for rule in &g.sql {
+        match rule_hit(rule, g, call) {
+            Hit::No => {}
+            Hit::Maybe => chosen.push(rule),
+            Hit::Yes => {
+                certain = chosen.is_empty();
+                chosen.push(rule);
+                break;
+            }
+        }
+    }
+    let (first, others) = chosen.split_first()?;
+    let mut p = SqlPolicy {
+        read_only: first.read_only,
+        write: first.write,
+        deny: first.deny.clone(),
+        ask_tables: first.ask_tables.clone(),
+        ask_columns: first.ask_columns.clone(),
+        command_flags: first.command_flags.clone(),
+        file_flags: first.file_flags.clone(),
+        stdin: first.stdin,
+    };
+    if certain {
+        return Some(p);
+    }
+    for r in others {
+        p.read_only = p.read_only.max(r.read_only);
+        p.write = p.write.max(r.write);
+        union(&mut p.deny, &r.deny);
+        union(&mut p.ask_tables, &r.ask_tables);
+        union(&mut p.ask_columns, &r.ask_columns);
+        union(&mut p.command_flags, &r.command_flags);
+        union(&mut p.file_flags, &r.file_flags);
+        p.stdin |= r.stdin;
+    }
+    Some(p)
 }
 
 enum Wrapped {
@@ -990,6 +1323,7 @@ struct Scanner<'a> {
     /// emitted.
     plain_commands: Vec<String>,
     cwds: Vec<Cwd>,
+    files: HashMap<String, Option<String>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -1128,13 +1462,90 @@ impl<'a> Scanner<'a> {
                     if depth == 0 && always_runs(node, src) {
                         self.cwds.clear();
                     }
+                    self.files.retain(|path, _| path.starts_with('/'));
                     self.add_cwds(next);
                 }
-                "popd" => self.add_cwds(vec![Cwd::Unknown]),
+                "popd" => {
+                    self.files.retain(|path, _| path.starts_with('/'));
+                    self.add_cwds(vec![Cwd::Unknown]);
+                }
                 _ => {}
             }
         }
-        self.analyze(&tokens, &templates, &temps, depth, Vec::new());
+        let mut input = Input { stdin: None, assigns: prefix_assigns(node, src, &self.env) };
+        if self.cfg.guarded.values().any(|g| !g.sql.is_empty()) {
+            input.stdin = Some(stdin_of(node, src, &self.env));
+        }
+        self.analyze(&tokens, &templates, &temps, depth, Vec::new(), input);
+        for t in tokens.iter().skip(1).flatten() {
+            if let Some(f) = self.files.get_mut(t) {
+                *f = None;
+            }
+        }
+    }
+
+    fn sql_verdict(&self, policy: &SqlPolicy, call: &Call, stdin: Option<&Stdin>) -> crate::sql::Verdict {
+        use crate::sql::{Verdict, classify};
+        let rules = crate::sql::Policy {
+            deny: &policy.deny,
+            ask_tables: &policy.ask_tables,
+            ask_columns: &policy.ask_columns,
+            functions: &self.cfg.sql_functions,
+        };
+        let mut verdict = Verdict::default();
+        let mut sources = 0;
+        if call.rest.iter().zip(call.words).any(|(t, w)| t.is_none() && w.bare) {
+            verdict.merge(Verdict::unknown("an unquoted argument built at runtime"));
+        }
+        for flag in &policy.command_flags {
+            for value in flag_occurrences(call.rest, flag) {
+                sources += 1;
+                verdict.merge(match value {
+                    Some(sql) => classify(&sql, &rules),
+                    None => Verdict::unknown("SQL built at runtime"),
+                });
+            }
+        }
+        let mut read_stdin = policy.stdin;
+        for flag in &policy.file_flags {
+            for value in flag_occurrences(call.rest, flag) {
+                sources += 1;
+                verdict.merge(match value.as_deref() {
+                    Some("-") => {
+                        read_stdin = true;
+                        continue;
+                    }
+                    Some(path) => self.file_verdict(path, &rules),
+                    None => Verdict::unknown("a SQL file named at runtime"),
+                });
+            }
+        }
+        if read_stdin {
+            match stdin {
+                Some(Stdin::Text(sql)) => {
+                    sources += 1;
+                    verdict.merge(classify(sql, &rules));
+                }
+                Some(Stdin::File(Some(path))) => {
+                    sources += 1;
+                    verdict.merge(self.file_verdict(path, &rules));
+                }
+                Some(Stdin::File(None)) => verdict.merge(Verdict::unknown("stdin from a file named at runtime")),
+                Some(Stdin::Opaque(why)) => verdict.merge(Verdict::unknown(why.clone())),
+                Some(Stdin::Inherited) | None => {}
+            }
+        }
+        if sources == 0 {
+            verdict.merge(Verdict::unknown("no SQL in the command"));
+        }
+        verdict
+    }
+
+    fn file_verdict(&self, path: &str, rules: &crate::sql::Policy) -> crate::sql::Verdict {
+        match self.files.get(path) {
+            Some(Some(sql)) => crate::sql::classify(sql, rules),
+            _ => crate::sql::Verdict::unknown(format!("contents of {path} are not visible")),
+        }
     }
 
     fn add_cwds(&mut self, next: Vec<Cwd>) {
@@ -1157,6 +1568,7 @@ impl<'a> Scanner<'a> {
         temps: &[Word],
         depth: usize,
         mut chain: Vec<String>,
+        mut input: Input,
     ) {
         let mut tokens = tokens;
         let mut templates = templates;
@@ -1186,6 +1598,7 @@ impl<'a> Scanner<'a> {
                         reason: g.reason.clone(),
                         subcommand: vec![target],
                         matched: Some("outside safe_paths".to_string()),
+                        sql: None,
                     }),
                     None => self.plain_commands.push(name),
                 }
@@ -1218,6 +1631,36 @@ impl<'a> Scanner<'a> {
                     action = Action::Ask;
                     matched = Some(hit);
                 }
+                let call = Call {
+                    path: &subcommand,
+                    stop,
+                    rest,
+                    words: temps.get(1..).unwrap_or_default(),
+                    assigns: &input.assigns,
+                };
+                let mut sql = None;
+                if let Some(policy) = sql_policy(g, &call) {
+                    let verdict = self.sql_verdict(&policy, &call, input.stdin.as_ref());
+                    action = if action == Action::Deny || verdict.denied.is_some() {
+                        Action::Deny
+                    } else if verdict.read_only() {
+                        policy.read_only
+                    } else {
+                        let mut a = action;
+                        if verdict.sensitive.is_some() {
+                            a = a.max(Action::Ask);
+                        }
+                        if verdict.write.is_some() {
+                            a = a.max(policy.write);
+                        }
+                        a
+                    };
+                    sql = Some(SqlNote {
+                        verdict: verdict.label().to_string(),
+                        blockers: verdict.blockers(),
+                        statements: verdict.statements,
+                    });
+                }
                 if let Some((_, t)) = templated {
                     subcommand.push(render_template(t));
                 }
@@ -1228,6 +1671,7 @@ impl<'a> Scanner<'a> {
                     reason: g.reason.clone(),
                     subcommand,
                     matched,
+                    sql,
                 });
                 return;
             }
@@ -1235,6 +1679,18 @@ impl<'a> Scanner<'a> {
             if let Some(w) = self.cfg.wrappers.get(&name) {
                 match find_wrapped(rest, w, temps.get(1..).unwrap_or_default()) {
                     Wrapped::At(i) => {
+                        for (j, t) in rest[..i].iter().enumerate() {
+                            match t.as_deref() {
+                                Some(a) if is_assignment(a) => {
+                                    let (n, v) = a.split_once('=').unwrap_or((a, ""));
+                                    input.assigns.push((n.to_string(), Some(v.to_string())));
+                                }
+                                None if temps.get(j + 1).is_some_and(|w| w.assigns) => {
+                                    input.assigns.push(("?".to_string(), None));
+                                }
+                                _ => {}
+                            }
+                        }
                         tokens = &rest[i..];
                         templates = &templates[i + 1..];
                         temps = &temps[i + 1..];
@@ -1293,7 +1749,37 @@ impl<'a> Scanner<'a> {
     }
 
     /// A heredoc fed to a shell is executed, so its body is real source.
+    fn track_writes(&mut self, node: Node, src: &[u8]) {
+        let mut cursor = node.walk();
+        let redirects: Vec<Node> = node.children(&mut cursor).collect();
+        let mut written = Vec::new();
+        for r in redirects.iter().filter(|r| r.kind() == "file_redirect") {
+            let mut c = r.walk();
+            let writes = r.children(&mut c).any(|t| !t.is_named() && t.kind().contains('>'));
+            if !writes {
+                continue;
+            }
+            match r.child_by_field_name("destination").and_then(|d| literal_of(d, src, &self.env)) {
+                Some(path) => written.push(path),
+                None => self.files.values_mut().for_each(|f| *f = None),
+            }
+        }
+        let heredoc = redirects.iter().find(|r| r.kind() == "heredoc_redirect");
+        let from_cat = node.child_by_field_name("body").is_some_and(|b| is_cat(b, src, &self.env));
+        for path in &written {
+            self.files.insert(path.clone(), None);
+        }
+        if let (true, Some(h), [path]) = (from_cat, heredoc, written.as_slice()) {
+            let mut c = h.walk();
+            let piped = h.children(&mut c).any(|n| n.kind() == "pipeline");
+            if !piped {
+                self.files.insert(path.clone(), heredoc_text(*h, src));
+            }
+        }
+    }
+
     fn handle_redirect(&mut self, node: Node, src: &[u8], depth: usize) {
+        self.track_writes(node, src);
         let Some(body) = node.child_by_field_name("body") else {
             return;
         };
@@ -1416,6 +1902,7 @@ pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
         cfg,
         findings: Vec::new(),
         cwds: vec![start],
+        files: HashMap::new(),
         env,
         plain_commands: Vec::new(),
     };

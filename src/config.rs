@@ -62,6 +62,59 @@ pub struct Guarded {
     pub safe_paths: Vec<String>,
     #[serde(default)]
     pub path_flags: Vec<String>,
+    #[serde(default)]
+    pub sql: Vec<SqlRule>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlRule {
+    #[serde(default)]
+    pub subcommand: Option<String>,
+    #[serde(default)]
+    pub flag_values: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub operands: Vec<String>,
+    #[serde(default)]
+    pub env_values: HashMap<String, Vec<String>>,
+    #[serde(default = "default_command_flags")]
+    pub command_flags: Vec<String>,
+    #[serde(default = "default_file_flags")]
+    pub file_flags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub stdin: bool,
+    #[serde(default = "default_allow")]
+    pub read_only: Action,
+    #[serde(default = "default_ask")]
+    pub write: Action,
+    #[serde(default = "default_sql_deny")]
+    pub deny: Vec<String>,
+    #[serde(default = "default_ask_tables")]
+    pub ask_tables: Vec<String>,
+    #[serde(default = "default_ask_columns")]
+    pub ask_columns: Vec<String>,
+}
+
+fn owned(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+fn default_command_flags() -> Vec<String> {
+    owned(&["-c", "--command"])
+}
+fn default_file_flags() -> Vec<String> {
+    owned(&["-f", "--file"])
+}
+fn default_allow() -> Action {
+    Action::Allow
+}
+fn default_sql_deny() -> Vec<String> {
+    owned(crate::sql::DEFAULT_DENY)
+}
+fn default_ask_tables() -> Vec<String> {
+    owned(crate::sql::DEFAULT_ASK_TABLES)
+}
+fn default_ask_columns() -> Vec<String> {
+    owned(crate::sql::DEFAULT_ASK_COLUMNS)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -171,6 +224,10 @@ pub struct RawConfig {
     pub log_redact_flags: Vec<String>,
     #[serde(default)]
     pub llm: Option<LlmConfig>,
+    #[serde(default)]
+    pub sql_functions: Vec<String>,
+    #[serde(default)]
+    pub sql_functions_replace: bool,
 }
 
 fn default_ask() -> Action {
@@ -197,6 +254,7 @@ pub struct Config {
     pub log_path: Option<String>,
     pub log_redact_flags: Vec<String>,
     pub llm: Option<LlmConfig>,
+    pub sql_functions: HashSet<String>,
 }
 
 impl Config {
@@ -210,6 +268,10 @@ impl Config {
                 (g.name.clone(), g)
             })
             .collect();
+        let mut sql_functions: HashSet<String> = raw.sql_functions.iter().map(|f| f.to_ascii_lowercase()).collect();
+        if !raw.sql_functions_replace {
+            sql_functions.extend(crate::sql::DEFAULT_FUNCTIONS.iter().map(|f| f.to_string()));
+        }
         Config {
             fail_closed: raw.fail_closed,
             flag_syntax_errors: raw.flag_syntax_errors,
@@ -222,6 +284,7 @@ impl Config {
             log_path: raw.log_path,
             log_redact_flags: raw.log_redact_flags,
             llm: raw.llm,
+            sql_functions,
         }
     }
 
@@ -272,8 +335,10 @@ impl Config {
                     existing.ask.extend(g.ask.clone());
                     existing.ask_flags.extend(g.ask_flags.clone());
                     existing.ask_operands.extend(g.ask_operands.clone());
+                    existing.sql.extend(g.sql.iter().cloned().map(tighten));
                 })
                 .or_insert_with(|| Guarded {
+                    sql: g.sql.iter().cloned().map(tighten).collect(),
                     allow: Vec::new(),
                     help_flags: Vec::new(),
                     templated: Vec::new(),
@@ -297,6 +362,11 @@ impl Config {
     pub fn merge_project_for_test(&mut self, other: Config) {
         self.merge_project(other)
     }
+}
+
+fn tighten(mut rule: SqlRule) -> SqlRule {
+    rule.read_only = rule.read_only.max(Action::Ask);
+    rule
 }
 
 fn user_config_path() -> Option<PathBuf> {

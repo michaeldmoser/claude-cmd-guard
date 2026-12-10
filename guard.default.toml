@@ -149,6 +149,9 @@ value_flags = ["-a", "--app", "-r", "--remote", "--addon", "-n", "--num"]
 allow = ["ps", "apps", "releases", "addons", "domains", "regions"]
 # `config` and `config:get` print live credentials — left on `action`.
 
+[[guarded.sql]]
+subcommand = "pg:psql"
+
 [[guarded]]
 name = "argocd"
 action = "ask"

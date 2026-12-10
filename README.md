@@ -343,6 +343,85 @@ ask_operands = [{ subcommand = "push", operands = ["production", "+production", 
 An operand built at runtime asks whenever its literal parts could still match,
 so `"$BRANCH"` asks and `$sha:refs/heads/staging` does not.
 
+### SQL classification
+
+Target rules can only say *where* a query goes. A `sql` rule also reads *what*
+it does, with Postgres's own parser (`libpg_query`), so a provably read-only
+query against production need not prompt while a destructive one is refused:
+
+```toml
+[[guarded]]
+name = "psql"
+action = "ask"
+allow = ["localhost"]
+
+[[guarded.sql]]
+flag_values = { "-h" = ["*.prod.example.com"], "--host" = ["*.prod.example.com"] }
+operands = ["postgres://*@*.prod.example.com*", "postgresql://*@*.prod.example.com*"]
+env_values = { PGHOST = ["*.prod.example.com"] }
+```
+
+The shipped config adds one for `heroku pg:psql`.
+
+**Attaching.** `sql` rules are tried in order and the first that matches
+applies. A rule matches on `subcommand` (a pattern, any when omitted) and, if
+it lists any, on one of `flag_values`, `operands` or `env_values` (`VAR=x`
+before the command or through `env`). When the target is built at runtime
+(`-h "$HOST"`, `"$DATABASE_URL"`), every rule that could match is merged,
+strictest setting winning. A target no rule matches keeps its old decision,
+so local databases are untouched.
+
+**Sources.** SQL is read from `-c`/`--command`, a heredoc, a here-string,
+`echo`/`printf` piped in, and `-f`/`< file` when that file was written by a
+`cat > file <<'EOF'` earlier in the same command and not touched since. Every
+source is judged. A file written any other way, SQL built at runtime, a heredoc
+with expansions and an unquoted runtime argument are *unknown*. The guard reads
+the command, not the filesystem.
+
+**Verdicts.** All statements must be `SELECT`, `VALUES`, `SHOW`, `EXPLAIN`,
+`COPY … TO STDOUT`, transaction control, or `SET` of a harmless setting
+(`statement_timeout`, `work_mem`, …), and every function must be on the
+allow-list, or the SQL is a *write*. So are `SELECT … INTO`, locking clauses,
+data-modifying CTEs, `SET search_path`/`ROLE` and anything not listed. psql
+meta-commands pass only when they describe (`\d*`, `\x`, `\timing`, …), with
+no backticks.
+
+| Verdict | Decision |
+|---|---|
+| read-only | `read_only` (default `allow`) |
+| write | the stricter of the target's decision and `write` (default `ask`) |
+| sensitive: touches `ask_tables` / `ask_columns` | at least `ask` |
+| denied: matches `deny` | `deny` |
+| unknown | the target's decision |
+
+A target-level `deny` always wins. The default `deny` list is `drop`,
+`truncate`, `alter`, `grant`, `revoke`, `create_role`, `alter_role`,
+`drop_role`, `copy_to_program`, `copy_from_program`, `delete_without_where` and
+`update_without_where` (which also catch a `WHERE` with no column in it, such
+as `WHERE true`). Any statement can be named by its snake-cased node,
+like `insert` or `create_index`.
+
+A rule can let writes through and still ask for secrets, which suits a read
+replica, where a write fails anyway:
+
+```toml
+[[guarded.sql]]
+flag_values = { "-h" = ["replica.prod.example.com"] }
+write = "allow"
+ask_tables = ["api_keys", "*_tokens"]
+ask_columns = ["*password", "*token*"]
+```
+
+`sql_functions` at the top level adds to the built-in function allow-list;
+`sql_functions_replace = true` uses yours alone. A project config can add `sql`
+rules and stricter lists, but its `read_only` is raised to at least `ask`, and
+it cannot add functions.
+
+Replayed against 477 logged database calls: 40 prompts became outright allows
+and 21 more became read-only but stayed with the normal flow because of other
+commands in the call; one `DROP TABLE` was denied. Latency rose from 3.9 to
+4.5 ms.
+
 ## Known limitations
 
 - **Opaque scripts.** `./deploy.sh`, `bash deploy.sh` or `bash "$SCRIPT"` may
@@ -354,6 +433,9 @@ so `"$BRANCH"` asks and `$sha:refs/heads/staging` does not.
   between calls, but the hook only sees the command in front of it, so a name
   assigned in a previous call is unknown and prompts. Assign it in the same
   command line to have it resolved.
+- **SQL that calls user code indirectly.** Custom operators, casts and views
+  can run functions the classifier never sees. `SET search_path` is
+  a write, so an allow-listed name cannot be redirected within the call.
 - **`bypassPermissions` mode** ignores all hook decisions. That is Claude Code
   behaviour, not something the hook can override.
 - **Syntax errors** are not treated as a signal by default. Measured on the

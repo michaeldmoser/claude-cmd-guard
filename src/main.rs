@@ -62,12 +62,13 @@ fn doctor() -> ExitCode {
     println!("guarded       :");
     for g in guarded {
         println!(
-            "  {:<10} default={:<5} allow={} ask={} deny={}",
+            "  {:<10} default={:<5} allow={} ask={} deny={} sql={}",
             g.name,
             g.action.unwrap_or(Action::Ask).as_str(),
             g.allow.len(),
             g.ask.len(),
-            g.deny.len()
+            g.deny.len(),
+            g.sql.len()
         );
         for (label, list) in [
             ("allow", &g.allow),

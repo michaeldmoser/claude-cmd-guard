@@ -136,14 +136,24 @@ fn mask_operand(tok: &str) -> String {
 
 fn finding_json(f: &Finding) -> serde_json::Value {
     match f {
-        Finding::Guarded { name, action, chain, subcommand, matched, .. } => serde_json::json!({
-            "kind": "guarded",
-            "tool": name,
-            "subcommand": subcommand.iter().map(|t| mask_operand(t)).collect::<Vec<_>>(),
-            "matched": matched,
-            "action": action.as_str(),
-            "chain": chain,
-        }),
+        Finding::Guarded { name, action, chain, subcommand, matched, sql, .. } => {
+            let mut v = serde_json::json!({
+                "kind": "guarded",
+                "tool": name,
+                "subcommand": subcommand.iter().map(|t| mask_operand(t)).collect::<Vec<_>>(),
+                "matched": matched,
+                "action": action.as_str(),
+                "chain": chain,
+            });
+            if let Some(note) = sql {
+                v["sql"] = serde_json::json!({
+                    "verdict": note.verdict,
+                    "statements": note.statements,
+                    "blockers": note.blockers,
+                });
+            }
+            v
+        }
         Finding::Unresolved { what, action } => serde_json::json!({
             "kind": "unresolved",
             "what": what,
@@ -210,6 +220,9 @@ struct Stats {
     matched_rules: BTreeMap<String, usize>,
     unvetted: BTreeMap<String, usize>,
     unresolved: BTreeMap<String, usize>,
+    sql_upgrades: BTreeMap<String, usize>,
+    sql_blockers: BTreeMap<String, usize>,
+    sql_denied: BTreeMap<String, usize>,
     total: usize,
     first: Option<String>,
     last: Option<String>,
@@ -250,12 +263,31 @@ fn tally(stats: &mut Stats, rec: &serde_json::Value) {
             format!("{tool} {}", sub.join(" "))
         };
         match f.get("action").and_then(|v| v.as_str()) {
-            Some("ask") | Some("deny") => *stats.asked.entry(label).or_default() += 1,
-            Some("allow") => *stats.allowed.entry(label).or_default() += 1,
+            Some("ask") | Some("deny") => *stats.asked.entry(label.clone()).or_default() += 1,
+            Some("allow") => *stats.allowed.entry(label.clone()).or_default() += 1,
             _ => {}
         }
         if let Some(m) = f.get("matched").and_then(|v| v.as_str()) {
             *stats.matched_rules.entry(format!("{tool}: {m}")).or_default() += 1;
+        }
+        if let Some(sql) = f.get("sql") {
+            let verdict = sql.get("verdict").and_then(|v| v.as_str()).unwrap_or_default();
+            let action = f.get("action").and_then(|v| v.as_str()).unwrap_or_default();
+            let blockers = sql.get("blockers").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|b| b.as_str());
+            match (verdict, action) {
+                ("read-only", "allow") => *stats.sql_upgrades.entry(label.clone()).or_default() += 1,
+                ("denied", _) => {
+                    for b in blockers {
+                        *stats.sql_denied.entry(b.to_string()).or_default() += 1;
+                    }
+                }
+                ("read-only", _) => {}
+                _ => {
+                    for b in blockers {
+                        *stats.sql_blockers.entry(b.to_string()).or_default() += 1;
+                    }
+                }
+            }
         }
     }
 }
@@ -334,6 +366,19 @@ pub fn report(cfg: &Config) -> Result<(), String> {
         println!("\nblocked an outright allow  (candidates for `benign_commands`)");
         for (k, v) in top(&stats.unvetted, 15) {
             println!("  {v:>6}  {k}");
+        }
+    }
+
+    for (title, map) in [
+        ("sql read-only upgrades  (audit these)", &stats.sql_upgrades),
+        ("sql blockers  (candidates for `sql_functions`, or real writes)", &stats.sql_blockers),
+        ("sql denied statements", &stats.sql_denied),
+    ] {
+        if !map.is_empty() {
+            println!("\n{title}");
+            for (k, v) in top(map, 15) {
+                println!("  {v:>6}  {k}");
+            }
         }
     }
 
