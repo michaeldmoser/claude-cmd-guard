@@ -61,6 +61,8 @@ pub struct Guarded {
     #[serde(default)]
     pub safe_paths: Vec<String>,
     #[serde(default)]
+    pub owned_worktrees: bool,
+    #[serde(default)]
     pub path_flags: Vec<String>,
     #[serde(default)]
     pub sql: Vec<SqlRule>,
@@ -343,6 +345,7 @@ impl Config {
                     help_flags: Vec::new(),
                     templated: Vec::new(),
                     safe_paths: Vec::new(),
+                    owned_worktrees: false,
                     path_flags: Vec::new(),
                     ..g
                 });

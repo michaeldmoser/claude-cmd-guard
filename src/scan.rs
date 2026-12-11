@@ -708,12 +708,44 @@ fn safe_target(p: &str, roots: &[String], cwds: &[Cwd], remote: bool) -> bool {
     })
 }
 
+fn owned_target(p: &str, cwds: &[Cwd], session: &str) -> bool {
+    let candidates: Vec<String> = if p.starts_with('/') {
+        vec![p.to_string()]
+    } else if p.starts_with('~') {
+        return false;
+    } else {
+        let mut known = Vec::new();
+        for c in cwds {
+            match c {
+                Cwd::Known(base) => known.push(format!("{base}/{p}")),
+                Cwd::Unknown => return false,
+            }
+        }
+        known
+    };
+    candidates.iter().all(|c| {
+        let Some(real) = physical(c) else {
+            return false;
+        };
+        let real_path = std::path::Path::new(&real);
+        if real_path.join(".git").exists() {
+            return false;
+        }
+        let Some(worktree) = real_path.ancestors().skip(1).find(|d| d.join(".git").exists()) else {
+            return false;
+        };
+        crate::stamp::owner(worktree).as_deref() == Some(session)
+            && under_root(&real, &[worktree.display().to_string()])
+    })
+}
+
 fn unsafe_target(
     g: &crate::config::Guarded,
     rest: &[Token],
     chain: &[String],
     env: &Env,
     cwds: &[Cwd],
+    session: Option<&str>,
 ) -> Option<String> {
     let mut applies = g.path_flags.is_empty();
     let mut targets = Vec::new();
@@ -745,8 +777,10 @@ fn unsafe_target(
         }
     }
     let remote = chain.iter().any(|c| c == "ssh");
+    let owner = session.filter(|s| g.owned_worktrees && !remote && !s.is_empty());
     targets.into_iter().find_map(|text| match text {
         Some(p) if safe_target(p, &roots, cwds, remote) => None,
+        Some(p) if owner.is_some_and(|s| owned_target(p, cwds, s)) => None,
         Some(p) => Some(p.to_string()),
         None => Some("…".to_string()),
     })
@@ -1349,6 +1383,7 @@ struct Scanner<'a> {
     plain_commands: Vec<String>,
     cwds: Vec<Cwd>,
     files: HashMap<String, Option<String>>,
+    session: Option<String>,
 }
 
 impl<'a> Scanner<'a> {
@@ -1615,7 +1650,7 @@ impl<'a> Scanner<'a> {
             if let Some(g) = self.cfg.guarded.get(&name)
                 && !g.safe_paths.is_empty()
             {
-                match unsafe_target(g, rest, &chain, &self.env, &self.cwds) {
+                match unsafe_target(g, rest, &chain, &self.env, &self.cwds, self.session.as_deref()) {
                     Some(target) => self.findings.push(Finding::Guarded {
                         name,
                         action: g.action.unwrap_or(Action::Ask),
@@ -1923,6 +1958,10 @@ fn seed_env(cfg: &Config, cwd: Option<&str>) -> Env {
 }
 
 pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
+    scan_session(command, cfg, cwd, None)
+}
+
+pub fn scan_session(command: &str, cfg: &Config, cwd: Option<&str>, session: Option<&str>) -> Report {
     let env = seed_env(cfg, cwd);
     let start = env.get("PWD").map_or(Cwd::Unknown, |d| Cwd::Known(normalize(d)));
     let mut scanner = Scanner {
@@ -1932,6 +1971,7 @@ pub fn scan_in(command: &str, cfg: &Config, cwd: Option<&str>) -> Report {
         files: HashMap::new(),
         env,
         plain_commands: Vec::new(),
+        session: session.map(str::to_owned),
     };
     scanner.scan_source(command, 0);
 

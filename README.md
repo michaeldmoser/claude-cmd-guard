@@ -325,6 +325,42 @@ path outside the roots, `~`, `..`, a root itself, a top-level glob such as
 relative path over `ssh`, and targets fed through `xargs`. A project config
 cannot add or widen `safe_paths`.
 
+#### Worktrees the session created
+
+A long-running session (a loop driving subagents) often builds git worktrees
+outside `$CLAUDE_PROJECT_DIR` and then cleans up inside them. Widening
+`safe_paths` to their parent would also expose every other worktree there, so
+instead a session can be trusted with exactly the worktrees it made:
+
+```toml
+[[guarded]]
+name = "rm"
+path_flags = ["-r", "-R", "--recursive"]
+safe_paths = ["$CLAUDE_PROJECT_DIR", "$TMPDIR", "/tmp", "/private/tmp", "/var/folders"]
+owned_worktrees = true
+```
+
+Worktrees are stamped at creation by a git config hook (git 2.54+), which runs
+alongside any hooks a repository already has:
+
+```sh
+git config --global hook.claude-session.event post-checkout
+git config --global hook.claude-session.command "/path/to/claude-cmd-guard --stamp-worktree"
+```
+
+On a new checkout (`git worktree add`, from any script or tool) with
+`CLAUDE_CODE_SESSION_ID` set, it writes the session id to `claude-session` in
+the worktree's private git directory. It never overwrites a stamp and never
+fails the checkout. Subagents share their parent's session id.
+
+A target outside `safe_paths` then passes when the nearest enclosing worktree
+(a `.git` *file*; a main clone never counts) carries the hook's `session_id`.
+The other path rules still apply: the worktree itself, `.git`, `..`, globs and
+symlinks that lead out all ask. Worktrees from other sessions, unstamped ones,
+and separate `claude -p` processes (their own session id) ask as before. A
+project config cannot set `owned_worktrees`. The stamp guards against
+accidents, not an agent set on forging one.
+
 ### Operand rules
 
 Subcommand patterns stop at the first flag, so they cannot see `production`

@@ -1,4 +1,4 @@
-use claude_cmd_guard::{audit, config, llm, scan};
+use claude_cmd_guard::{audit, config, llm, scan, stamp};
 use config::Action;
 use std::io::Read;
 use std::process::ExitCode;
@@ -10,6 +10,8 @@ claude-cmd-guard - Claude Code PreToolUse hook for guarded CLI invocations
   --check <command>  scan one command and report what it would decide
   --doctor           show the active config and where it came from
   --report           summarise the decision log to help refine the rules
+  --stamp-worktree   git post-checkout hook: mark a new worktree with the
+                     Claude Code session that created it
   --help
 ";
 
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--doctor") => doctor(),
+        Some("--stamp-worktree") => stamp_worktree(args.get(1).map(String::as_str)),
         Some("--report") => match audit::report(&config::load(None).config) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -37,6 +40,20 @@ fn main() -> ExitCode {
         },
         _ => hook(),
     }
+}
+
+fn stamp_worktree(previous_head: Option<&str>) -> ExitCode {
+    let git_dir = std::process::Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    if let (Some(dir), Some(head)) = (git_dir, previous_head) {
+        let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+        stamp::write(std::path::Path::new(dir.trim()), head, session.as_deref());
+    }
+    ExitCode::SUCCESS
 }
 
 fn doctor() -> ExitCode {
@@ -81,6 +98,9 @@ fn doctor() -> ExitCode {
                 println!("               {label}: {}", list.join(", "));
             }
         }
+        if g.owned_worktrees {
+            println!("               owned_worktrees: true");
+        }
     }
     let mut wrappers: Vec<_> = loaded.config.wrappers.keys().cloned().collect();
     wrappers.sort();
@@ -104,7 +124,8 @@ fn check(command: &str) -> ExitCode {
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
-    let mut report = scan::scan_in(command, &loaded.config, cwd.as_deref());
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    let mut report = scan::scan_session(command, &loaded.config, cwd.as_deref(), session.as_deref());
     llm::review(&mut report, &loaded.config, command);
     match (report.action(), report.withheld()) {
         (Some(action), _) => println!("{}", format_reasons(action.as_str(), &report.reasons())),
@@ -148,7 +169,8 @@ fn hook() -> ExitCode {
 
     let cwd = payload.get("cwd").and_then(|v| v.as_str());
     let loaded = config::load(cwd);
-    let mut report = scan::scan_in(command, &loaded.config, cwd);
+    let session = payload.get("session_id").and_then(|v| v.as_str());
+    let mut report = scan::scan_session(command, &loaded.config, cwd, session);
     llm::review(&mut report, &loaded.config, command);
     audit::write(&loaded.config, &report, command, &payload);
 
