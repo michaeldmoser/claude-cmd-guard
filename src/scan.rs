@@ -328,7 +328,7 @@ fn template_of(node: Node, src: &[u8], env: &Env, quoted: bool) -> Option<Templa
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "string_content" {
-                    out.push(Part::Lit(unescape_word(child.utf8_text(src).ok()?)));
+                    out.push(Part::Lit(unescape_dquoted(child.utf8_text(src).ok()?)));
                 } else {
                     out.extend(template_of(child, src, env, true)?);
                 }
@@ -767,6 +767,24 @@ fn unescape_word(s: &str) -> String {
     out
 }
 
+fn unescape_dquoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('\n')) => {
+                chars.next();
+            }
+            ('\\', Some(&next @ ('$' | '`' | '"' | '\\'))) => {
+                chars.next();
+                out.push(next);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The literal value of a node, or `None` if any part of it is dynamic.
 fn literal_of(node: Node, src: &[u8], env: &Env) -> Token {
     match node.kind() {
@@ -786,7 +804,7 @@ fn literal_of(node: Node, src: &[u8], env: &Env) -> Token {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "string_content" {
-                    out.push_str(&unescape_word(child.utf8_text(src).ok()?));
+                    out.push_str(&unescape_dquoted(child.utf8_text(src).ok()?));
                 } else {
                     out.push_str(&literal_of(child, src, env)?);
                 }

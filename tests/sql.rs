@@ -148,6 +148,14 @@ fn psql_meta_commands_are_judged_individually() {
 }
 
 #[test]
+fn a_double_quoted_backslash_before_an_ordinary_character_survives() {
+    assert_eq!(decide(&format!(r#"{PRIMARY} -c "\d teammates""#)), Some(Action::Allow));
+    assert_eq!(decide(&format!(r#"{PRIMARY} -c "\dt+""#)), Some(Action::Allow));
+    assert_eq!(decide(&format!(r#"{PRIMARY} -c "\! rm -rf /""#)), Some(Action::Ask));
+    assert_eq!(decide(&format!(r#"{PRIMARY} -c "select '\$x'""#)), Some(Action::Allow));
+}
+
+#[test]
 fn sql_arrives_through_heredocs_here_strings_and_pipes() {
     assert_eq!(decide(&format!("{PRIMARY} <<'SQL'\nselect 1;\nSQL")), Some(Action::Allow));
     assert_eq!(decide(&format!("{PRIMARY} <<SQL\nselect 1;\nSQL")), Some(Action::Allow));
