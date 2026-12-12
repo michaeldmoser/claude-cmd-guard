@@ -84,6 +84,27 @@ All 11 remaining prompts are genuine dynamic execution (`eval "$(…)"`,
 `bash -c "$SCRIPT"`, a command name from `$(command -v …)`) — exactly what
 `fail_closed` is for.
 
+### Runtime values are sent back to Claude
+
+When the only reason to ask is a value known only at runtime, the hook denies
+the call and tells Claude to rewrite it with literal values instead of asking
+you. Covered: a command name, `bash -c` payload or wrapper operand built at
+runtime; a subcommand, flag value or `ask_operands` operand built at runtime;
+SQL, a SQL file name or stdin built at runtime; a `safe_paths` target built at
+runtime or read through `xargs`. Claude then runs the lookup as its own command
+and resubmits with the results written out, which the guard can check.
+
+If Claude cannot reasonably make it literal, it resubmits the command
+unchanged; a repeat within the same session (whitespace ignored) falls back to
+asking you. Repeats are tracked as command hashes in
+`~/.claude/cmd-guard-state/<session_id>`, pruned after a day.
+
+A literal reason to ask anywhere in the call — an `ask` rule, a write, a parse
+error, `curl … | bash` — still asks. `unresolved_action = "deny"` still denies
+outright. With the LLM review on, it runs first and a `safe` verdict still
+defers. Set `runtime_unknowns = "ask"` in your own config to turn this off; a
+project config cannot change it.
+
 ## Install
 
 ```sh
@@ -262,6 +283,7 @@ most-prompted        candidates for `allow`
 auto-approved        audit these
 never matched        dead weight in your config
 blocked an allow     candidates for `benign_commands`
+kicked back          runtime values sent back to Claude, and how often it resubmitted unchanged
 ```
 
 Secrets are stripped before writing: the value after any `log_redact_flags`

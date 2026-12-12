@@ -28,10 +28,12 @@ pub enum Finding {
         subcommand: Vec<String>,
         matched: Option<String>,
         sql: Option<SqlNote>,
+        runtime: Option<String>,
     },
     Unresolved {
         what: String,
         action: Action,
+        runtime: bool,
     },
 }
 
@@ -50,9 +52,17 @@ impl Finding {
         }
     }
 
+    pub fn runtime_cause(&self) -> Option<&str> {
+        match self {
+            Finding::Guarded { runtime, .. } => runtime.as_deref(),
+            Finding::Unresolved { what, runtime: true, .. } => Some(what),
+            Finding::Unresolved { .. } => None,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
-            Finding::Guarded { name, chain, reason, subcommand, matched, action, sql } => {
+            Finding::Guarded { name, chain, reason, subcommand, matched, action, sql, runtime } => {
                 let invocation = if subcommand.is_empty() {
                     format!("`{name}`")
                 } else {
@@ -83,6 +93,9 @@ impl Finding {
                     if overruled.is_some() {
                         s.push_str(&format!(" -> {}", verb(*action)));
                     }
+                }
+                if let Some(cause) = runtime {
+                    s.push_str(&format!(" - {cause}"));
                 }
                 if let Some(r) = reason {
                     s.push_str(&format!(" ({r})"));
@@ -221,7 +234,7 @@ impl Word {
     }
 }
 
-fn operand_escalation(g: &crate::config::Guarded, rest: &[Token], words: &[Word]) -> Option<String> {
+fn operand_escalation(g: &crate::config::Guarded, rest: &[Token], words: &[Word]) -> Option<(String, bool)> {
     if g.ask_operands.is_empty() {
         return None;
     }
@@ -259,7 +272,7 @@ fn operand_escalation(g: &crate::config::Guarded, rest: &[Token], words: &[Word]
                 (None, None) => true,
             };
             let shown = rest[i].clone().unwrap_or_else(|| shape.map_or_else(|| "…".to_string(), render_template));
-            hit.then(|| format!("{shown} on {}", rule.subcommand))
+            hit.then(|| (format!("{shown} on {}", rule.subcommand), rest[i].is_none()))
         })
     })
 }
@@ -392,14 +405,16 @@ fn flag_escalation(
     path: &[String],
     rest: &[Token],
     templated: Option<usize>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     g.ask_flags
         .iter()
         .filter(|rule| subcommand_matches(&rule.subcommand, path) && !excepted(rule, path))
-        .find_map(|rule| first_flag_hit(rule, rest, templated).map(|hit| format!("{hit} on {}", rule.subcommand)))
+        .find_map(|rule| {
+            first_flag_hit(rule, rest, templated).map(|(hit, runtime)| (format!("{hit} on {}", rule.subcommand), runtime))
+        })
 }
 
-fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Option<usize>) -> Option<String> {
+fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Option<usize>) -> Option<(String, bool)> {
     let is_safe = |flag: &str, value: Option<&str>| {
         rule.safe_values
             .get(flag)
@@ -414,7 +429,7 @@ fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Opt
                 i += 1;
                 continue;
             }
-            return Some("an argument built at runtime".to_string());
+            return Some(("an argument built at runtime".to_string(), true));
         };
         i += 1;
         if let Some(long) = text.strip_prefix("--").filter(|l| !l.is_empty()) {
@@ -427,7 +442,7 @@ fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Opt
             }
             let value = attached.or_else(|| next_value(i - 1));
             if !is_safe(&name, value) {
-                return Some(name);
+                return Some((name, value.is_none() && rest.get(i).is_some_and(Option::is_none)));
             }
             if attached.is_none() {
                 i += 1;
@@ -441,7 +456,7 @@ fn first_flag_hit(rule: &crate::config::FlagRule, rest: &[Token], templated: Opt
                 let remainder = &cluster[pos + c.len_utf8()..];
                 let value = if remainder.is_empty() { next_value(i - 1) } else { Some(remainder) };
                 if !is_safe(&flag, value) {
-                    return Some(flag);
+                    return Some((flag, value.is_none() && remainder.is_empty() && rest.get(i).is_some_and(Option::is_none)));
                 }
                 if remainder.is_empty() {
                     i += 1;
@@ -746,7 +761,7 @@ fn unsafe_target(
     env: &Env,
     cwds: &[Cwd],
     session: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let mut applies = g.path_flags.is_empty();
     let mut targets = Vec::new();
     let mut after_ddash = false;
@@ -765,7 +780,7 @@ fn unsafe_target(
         return None;
     }
     if chain.iter().any(|c| c == "xargs") {
-        return Some("<targets read from stdin>".to_string());
+        return Some(("<targets read from stdin>".to_string(), true));
     }
     let mut roots: Vec<String> = Vec::new();
     for root in g.safe_paths.iter().filter_map(|r| expand_root(r, env)) {
@@ -781,8 +796,8 @@ fn unsafe_target(
     targets.into_iter().find_map(|text| match text {
         Some(p) if safe_target(p, &roots, cwds, remote) => None,
         Some(p) if owner.is_some_and(|s| owned_target(p, cwds, s)) => None,
-        Some(p) => Some(p.to_string()),
-        None => Some("…".to_string()),
+        Some(p) => Some((p.to_string(), false)),
+        None => Some(("…".to_string(), true)),
     })
 }
 
@@ -1388,11 +1403,16 @@ struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     fn unresolved(&mut self, what: impl Into<String>) {
+        self.push_unresolved(what.into(), false);
+    }
+
+    fn unresolved_at_runtime(&mut self, what: impl Into<String>) {
+        self.push_unresolved(what.into(), true);
+    }
+
+    fn push_unresolved(&mut self, what: String, runtime: bool) {
         if self.cfg.fail_closed {
-            self.findings.push(Finding::Unresolved {
-                what: what.into(),
-                action: self.cfg.unresolved_action,
-            });
+            self.findings.push(Finding::Unresolved { what, action: self.cfg.unresolved_action, runtime });
         }
     }
 
@@ -1555,14 +1575,14 @@ impl<'a> Scanner<'a> {
         let mut verdict = Verdict::default();
         let mut sources = 0;
         if call.rest.iter().zip(call.words).any(|(t, w)| t.is_none() && w.bare) {
-            verdict.merge(Verdict::unknown("an unquoted argument built at runtime"));
+            verdict.merge(Verdict::runtime("an unquoted argument built at runtime"));
         }
         for flag in &policy.command_flags {
             for value in flag_occurrences(call.rest, flag) {
                 sources += 1;
                 verdict.merge(match value {
                     Some(sql) => classify(&sql, &rules),
-                    None => Verdict::unknown("SQL built at runtime"),
+                    None => Verdict::runtime("SQL built at runtime"),
                 });
             }
         }
@@ -1576,7 +1596,7 @@ impl<'a> Scanner<'a> {
                         continue;
                     }
                     Some(path) => self.file_verdict(path, &rules),
-                    None => Verdict::unknown("a SQL file named at runtime"),
+                    None => Verdict::runtime("a SQL file named at runtime"),
                 });
             }
         }
@@ -1590,8 +1610,14 @@ impl<'a> Scanner<'a> {
                     sources += 1;
                     verdict.merge(self.file_verdict(path, &rules));
                 }
-                Some(Stdin::File(None)) => verdict.merge(Verdict::unknown("stdin from a file named at runtime")),
-                Some(Stdin::Opaque(why)) => verdict.merge(Verdict::unknown(why.clone())),
+                Some(Stdin::File(None)) => {
+                    sources += 1;
+                    verdict.merge(Verdict::runtime("stdin from a file named at runtime"));
+                }
+                Some(Stdin::Opaque(why)) => {
+                    sources += 1;
+                    verdict.merge(Verdict::runtime(why.clone()));
+                }
                 Some(Stdin::Inherited) | None => {}
             }
         }
@@ -1638,7 +1664,7 @@ impl<'a> Scanner<'a> {
                 return;
             };
             let Some(raw) = head.as_deref() else {
-                self.unresolved("the command name is built at runtime");
+                self.unresolved_at_runtime("the command name is built at runtime");
                 return;
             };
             if raw.is_empty() {
@@ -1651,15 +1677,19 @@ impl<'a> Scanner<'a> {
                 && !g.safe_paths.is_empty()
             {
                 match unsafe_target(g, rest, &chain, &self.env, &self.cwds, self.session.as_deref()) {
-                    Some(target) => self.findings.push(Finding::Guarded {
-                        name,
-                        action: g.action.unwrap_or(Action::Ask),
-                        chain,
-                        reason: g.reason.clone(),
-                        subcommand: vec![target],
-                        matched: Some("outside safe_paths".to_string()),
-                        sql: None,
-                    }),
+                    Some((target, runtime)) => {
+                        let action = g.action.unwrap_or(Action::Ask);
+                        self.findings.push(Finding::Guarded {
+                            name,
+                            action,
+                            chain,
+                            reason: g.reason.clone(),
+                            runtime: (runtime && action == Action::Ask).then(|| "a target built at runtime".to_string()),
+                            subcommand: vec![target],
+                            matched: Some("outside safe_paths".to_string()),
+                            sql: None,
+                        })
+                    }
                     None => self.plain_commands.push(name),
                 }
                 return;
@@ -1677,18 +1707,22 @@ impl<'a> Scanner<'a> {
                     .and_then(|i| Some((i, templates.get(i + 1)?.as_ref()?)));
                 let (mut action, mut matched) =
                     resolve_subcommand(g, &subcommand, templated.map(|(_, t)| t));
+                let mut runtime =
+                    (stop.is_some() && matched.is_none()).then(|| "an argument built at runtime".to_string());
                 if action < Action::Deny && asks_for_help(g, rest) {
                     action = Action::Allow;
                     matched = Some("--help".to_string());
                 } else if action < Action::Ask
-                    && let Some(hit) = flag_escalation(g, &subcommand, rest, templated.map(|(i, _)| i))
+                    && let Some((hit, dynamic)) = flag_escalation(g, &subcommand, rest, templated.map(|(i, _)| i))
                 {
                     action = Action::Ask;
+                    runtime = dynamic.then(|| format!("{hit} built at runtime"));
                     matched = Some(hit);
                 } else if action < Action::Ask
-                    && let Some(hit) = operand_escalation(g, rest, temps.get(1..).unwrap_or_default())
+                    && let Some((hit, dynamic)) = operand_escalation(g, rest, temps.get(1..).unwrap_or_default())
                 {
                     action = Action::Ask;
+                    runtime = dynamic.then(|| format!("an operand built at runtime ({hit})"));
                     matched = Some(hit);
                 }
                 let call = Call {
@@ -1702,6 +1736,10 @@ impl<'a> Scanner<'a> {
                 if let Some(policy) = sql_policy(g, &call) {
                     let target = action;
                     let verdict = self.sql_verdict(&policy, &call, input.stdin.as_ref());
+                    runtime = verdict
+                        .unknown
+                        .clone()
+                        .filter(|_| verdict.unknown_at_runtime && verdict.sensitive.is_none() && verdict.write.is_none());
                     action = if action == Action::Deny || verdict.denied.is_some() {
                         Action::Deny
                     } else if verdict.read_only() {
@@ -1731,6 +1769,7 @@ impl<'a> Scanner<'a> {
                     action,
                     chain,
                     reason: g.reason.clone(),
+                    runtime: runtime.filter(|_| action == Action::Ask),
                     subcommand,
                     matched,
                     sql,
@@ -1759,7 +1798,7 @@ impl<'a> Scanner<'a> {
                         continue;
                     }
                     Wrapped::Dynamic => {
-                        self.unresolved(format!("`{name}` operands are built at runtime"));
+                        self.unresolved_at_runtime(format!("`{name}` operands are built at runtime"));
                         return;
                     }
                     Wrapped::NotFound => {
@@ -1774,10 +1813,10 @@ impl<'a> Scanner<'a> {
                     Wrapped::At(i) => match rest[i].as_deref() {
                         Some(payload) => self.scan_source(payload, depth + 1),
                         None => self
-                            .unresolved(format!("`{name}` runs a string built at runtime")),
+                            .unresolved_at_runtime(format!("`{name}` runs a string built at runtime")),
                     },
                     Wrapped::Dynamic => {
-                        self.unresolved(format!("`{name}` operands are built at runtime"))
+                        self.unresolved_at_runtime(format!("`{name}` operands are built at runtime"))
                     }
                     Wrapped::NotFound => {}
                 }
@@ -1885,6 +1924,13 @@ pub struct Report {
     /// into an outright `allow`.
     pub unvetted: Vec<String>,
     pub llm: Option<crate::llm::Review>,
+    pub kickback: Option<Kickback>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kickback {
+    Sent,
+    Retried,
 }
 
 impl Report {
@@ -1916,6 +1962,15 @@ impl Report {
 
     pub fn reason(&self) -> String {
         self.reasons().join("\n")
+    }
+
+    pub fn runtime_only(&self) -> bool {
+        self.action() == Some(Action::Ask)
+            && self
+                .findings
+                .iter()
+                .filter(|f| f.action() >= Action::Ask)
+                .all(|f| f.runtime_cause().is_some())
     }
 
     /// Why an allow-listed command was withheld from an outright allow.
@@ -1994,5 +2049,5 @@ pub fn scan_session(command: &str, cfg: &Config, cwd: Option<&str>, session: Opt
     unvetted.sort();
     unvetted.dedup();
 
-    Report { findings: scanner.findings, unvetted, llm: None }
+    Report { findings: scanner.findings, unvetted, llm: None, kickback: None }
 }

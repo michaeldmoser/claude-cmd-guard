@@ -45,6 +45,7 @@ log_redact_flags = [
 # `unresolved_action` instead of staying silent.
 fail_closed = true
 unresolved_action = "ask"
+runtime_unknowns = "kickback"
 
 # Treating a tree-sitter parse error as unresolvable was measured against 11k
 # real command lines: 51 of the 52 it flagged were accepted by `bash -n`, so

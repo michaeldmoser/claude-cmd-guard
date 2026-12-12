@@ -87,7 +87,7 @@ pub fn review(report: &mut Report, cfg: &Config, command: &str) {
     let mut why = Vec::new();
     for f in asking {
         match f {
-            Finding::Unresolved { what, action: Action::Ask } => why.push(what.clone()),
+            Finding::Unresolved { what, action: Action::Ask, .. } => why.push(what.clone()),
             _ => return,
         }
     }

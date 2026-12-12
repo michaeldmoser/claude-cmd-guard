@@ -17,6 +17,23 @@ pub enum Action {
     Deny,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeUnknowns {
+    #[default]
+    Kickback,
+    Ask,
+}
+
+impl RuntimeUnknowns {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuntimeUnknowns::Kickback => "kickback",
+            RuntimeUnknowns::Ask => "ask",
+        }
+    }
+}
+
 impl Action {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -211,6 +228,8 @@ pub struct RawConfig {
     #[serde(default = "default_ask")]
     pub unresolved_action: Action,
     #[serde(default)]
+    pub runtime_unknowns: RuntimeUnknowns,
+    #[serde(default)]
     pub guarded: Vec<Guarded>,
     #[serde(default)]
     pub wrappers: Vec<Wrapper>,
@@ -244,6 +263,7 @@ pub struct Config {
     pub fail_closed: bool,
     pub flag_syntax_errors: bool,
     pub unresolved_action: Action,
+    pub runtime_unknowns: RuntimeUnknowns,
     pub guarded: HashMap<String, Guarded>,
     pub wrappers: HashMap<String, Wrapper>,
     pub shells: HashMap<String, Shell>,
@@ -278,6 +298,7 @@ impl Config {
             fail_closed: raw.fail_closed,
             flag_syntax_errors: raw.flag_syntax_errors,
             unresolved_action: raw.unresolved_action,
+            runtime_unknowns: raw.runtime_unknowns,
             guarded,
             wrappers: raw.wrappers.into_iter().map(|w| (w.name.clone(), w)).collect(),
             shells: raw.shells.into_iter().map(|s| (s.name.clone(), s)).collect(),

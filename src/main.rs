@@ -1,4 +1,4 @@
-use claude_cmd_guard::{audit, config, llm, scan, stamp};
+use claude_cmd_guard::{audit, config, kickback, llm, scan, stamp};
 use config::Action;
 use std::io::Read;
 use std::process::ExitCode;
@@ -74,6 +74,7 @@ fn doctor() -> ExitCode {
     );
     println!("fail_closed   : {}", loaded.config.fail_closed);
     println!("unresolved    : {}", loaded.config.unresolved_action.as_str());
+    println!("runtime values: {}", loaded.config.runtime_unknowns.as_str());
     let mut guarded: Vec<_> = loaded.config.guarded.values().collect();
     guarded.sort_by(|a, b| a.name.cmp(&b.name));
     println!("guarded       :");
@@ -128,6 +129,9 @@ fn check(command: &str) -> ExitCode {
     let mut report = scan::scan_session(command, &loaded.config, cwd.as_deref(), session.as_deref());
     llm::review(&mut report, &loaded.config, command);
     match (report.action(), report.withheld()) {
+        (Some(_), _) if kickback::applies(&report, &loaded.config) => {
+            println!("{}", format_reasons("kickback", &report.reasons()))
+        }
         (Some(action), _) => println!("{}", format_reasons(action.as_str(), &report.reasons())),
         (None, Some(why)) => println!("defer: {why}"),
         (None, None) if !report.findings.is_empty() => {
@@ -172,6 +176,7 @@ fn hook() -> ExitCode {
     let session = payload.get("session_id").and_then(|v| v.as_str());
     let mut report = scan::scan_session(command, &loaded.config, cwd, session);
     llm::review(&mut report, &loaded.config, command);
+    kickback::decide(&mut report, &loaded.config, command, session);
     audit::write(&loaded.config, &report, command, &payload);
 
     let Some(action) = report.action() else {
@@ -187,7 +192,14 @@ fn hook() -> ExitCode {
         };
     };
 
-    let mut reason = format_reasons("claude-cmd-guard", &report.reasons());
+    let (action, mut reason) = match report.kickback {
+        Some(scan::Kickback::Sent) => (Action::Deny, kickback::message(&report)),
+        Some(scan::Kickback::Retried) => (
+            action,
+            format_reasons("claude-cmd-guard (resubmitted unchanged after a runtime-values kickback)", &report.reasons()),
+        ),
+        None => (action, format_reasons("claude-cmd-guard", &report.reasons())),
+    };
     if !loaded.warnings.is_empty() {
         reason.push_str(&format!("\nconfig: {}", loaded.warnings.join("; ")));
     }

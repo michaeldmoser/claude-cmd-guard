@@ -1,5 +1,5 @@
 use crate::config::{Action, Config};
-use crate::scan::{Finding, Report};
+use crate::scan::{Finding, Kickback, Report};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -136,7 +136,7 @@ fn mask_operand(tok: &str) -> String {
 
 fn finding_json(f: &Finding) -> serde_json::Value {
     match f {
-        Finding::Guarded { name, action, chain, subcommand, matched, sql, .. } => {
+        Finding::Guarded { name, action, chain, subcommand, matched, sql, runtime, .. } => {
             let mut v = serde_json::json!({
                 "kind": "guarded",
                 "tool": name,
@@ -144,6 +144,7 @@ fn finding_json(f: &Finding) -> serde_json::Value {
                 "matched": matched,
                 "action": action.as_str(),
                 "chain": chain,
+                "runtime": runtime,
             });
             if let Some(note) = sql {
                 v["sql"] = serde_json::json!({
@@ -154,10 +155,11 @@ fn finding_json(f: &Finding) -> serde_json::Value {
             }
             v
         }
-        Finding::Unresolved { what, action } => serde_json::json!({
+        Finding::Unresolved { what, action, runtime } => serde_json::json!({
             "kind": "unresolved",
             "what": what,
             "action": action.as_str(),
+            "runtime": runtime,
         }),
     }
 }
@@ -178,7 +180,11 @@ pub fn write(cfg: &Config, report: &Report, command: &str, payload: &serde_json:
     let record = serde_json::json!({
         "ts": iso8601(epoch),
         "epoch": epoch,
-        "decision": report.action().map(Action::as_str).unwrap_or("defer"),
+        "decision": match report.kickback {
+            Some(Kickback::Sent) => "kickback",
+            _ => report.action().map(Action::as_str).unwrap_or("defer"),
+        },
+        "kickback_retry": report.kickback == Some(Kickback::Retried),
         "findings": report.findings.iter().map(finding_json).collect::<Vec<_>>(),
         "unvetted": report.unvetted,
         "llm": report.llm.as_ref().map(|r| r.describe()),
@@ -223,6 +229,9 @@ struct Stats {
     sql_upgrades: BTreeMap<String, usize>,
     sql_blockers: BTreeMap<String, usize>,
     sql_denied: BTreeMap<String, usize>,
+    kickbacks: BTreeMap<String, usize>,
+    kickbacks_sent: usize,
+    kickback_retries: usize,
     total: usize,
     first: Option<String>,
     last: Option<String>,
@@ -238,6 +247,22 @@ fn tally(stats: &mut Stats, rec: &serde_json::Value) {
 
     let decision = rec.get("decision").and_then(|v| v.as_str()).unwrap_or("?");
     *stats.decisions.entry(decision.to_string()).or_default() += 1;
+    if rec.get("kickback_retry").and_then(|v| v.as_bool()) == Some(true) {
+        stats.kickback_retries += 1;
+    }
+    if decision == "kickback" {
+        stats.kickbacks_sent += 1;
+        for f in rec.get("findings").and_then(|v| v.as_array()).into_iter().flatten() {
+            let cause = match f.get("runtime") {
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(serde_json::Value::Bool(true)) => f.get("what").and_then(|v| v.as_str()),
+                _ => None,
+            };
+            if let Some(c) = cause {
+                *stats.kickbacks.entry(c.to_string()).or_default() += 1;
+            }
+        }
+    }
 
     for c in rec.get("unvetted").and_then(|v| v.as_array()).into_iter().flatten() {
         if let Some(s) = c.as_str() {
@@ -379,6 +404,18 @@ pub fn report(cfg: &Config) -> Result<(), String> {
             for (k, v) in top(map, 15) {
                 println!("  {v:>6}  {k}");
             }
+        }
+    }
+
+    if stats.kickbacks_sent > 0 {
+        println!(
+            "\nkicked back for runtime values  ({} sent, {} resubmitted unchanged - {:.0}%)",
+            stats.kickbacks_sent,
+            stats.kickback_retries,
+            100.0 * stats.kickback_retries as f64 / stats.kickbacks_sent as f64
+        );
+        for (k, v) in top(&stats.kickbacks, 10) {
+            println!("  {v:>6}  {k}");
         }
     }
 

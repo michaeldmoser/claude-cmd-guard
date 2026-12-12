@@ -91,6 +91,7 @@ pub struct Verdict {
     pub sensitive: Option<String>,
     pub write: Option<String>,
     pub unknown: Option<String>,
+    pub unknown_at_runtime: bool,
 }
 
 impl Verdict {
@@ -126,6 +127,10 @@ impl Verdict {
         Verdict { unknown: Some(why.into()), ..Verdict::default() }
     }
 
+    pub fn runtime(why: impl Into<String>) -> Self {
+        Verdict { unknown_at_runtime: true, ..Verdict::unknown(why) }
+    }
+
     pub fn merge(&mut self, other: Verdict) {
         for s in other.statements {
             if !self.statements.contains(&s) {
@@ -135,6 +140,11 @@ impl Verdict {
         self.denied = self.denied.take().or(other.denied);
         self.sensitive = self.sensitive.take().or(other.sensitive);
         self.write = self.write.take().or(other.write);
+        self.unknown_at_runtime = match (&self.unknown, &other.unknown) {
+            (None, _) => other.unknown_at_runtime,
+            (_, None) => self.unknown_at_runtime,
+            _ => self.unknown_at_runtime && other.unknown_at_runtime,
+        };
         self.unknown = self.unknown.take().or(other.unknown);
     }
 
